@@ -1,9 +1,9 @@
 eia:
-  api_key: "YOUR_EIA_API_KEY"  # set EIA_API_KEY env var or replace this placeholder
+  api_key: "YOUR_EIA_API_KEY"  # keep as is; set the EIA_API_KEY env var (this file is public)
   base_url: "https://api.eia.gov/v2"
 
 fred:
-  api_key: "YOUR_FRED_API_KEY"  # set FRED_API_KEY env var or replace this placeholder
+  api_key: "YOUR_FRED_API_KEY"  # keep as is; set the FRED_API_KEY env var (this file is public)
 
 data:
   start_date: "2015-01-01"
@@ -32,7 +32,7 @@ data:
     total_elec_gen:       "ELEC.GEN.ALL-US-99.M"   # US total net electricity generation (k MWh)
 
 alpha_vantage:
-  api_key: "YOUR_ALPHA_VANTAGE_API_KEY"  # set ALPHA_VANTAGE_API_KEY env var or replace this placeholder
+  api_key: "YOUR_ALPHA_VANTAGE_API_KEY"  # keep as is; set the ALPHA_VANTAGE_API_KEY env var (this file is public)
   base_url: "https://www.alphavantage.co/query"
   series:
     av_copper:        "COPPER"           # LME copper price — industrial demand composite
