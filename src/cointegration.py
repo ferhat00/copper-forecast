@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAIRS = [
     ("gold", "gold"),
     ("aluminium", "aluminium"),
-    ("oil", "oil"),
+    ("oil_wti", "oil"),
     ("dxy", "dxy"),
-    ("cny_usd", "cny"),
+    ("usd_cny", "cny"),
 ]
 
 

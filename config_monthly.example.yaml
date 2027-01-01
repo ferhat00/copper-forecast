@@ -1,0 +1,47 @@
+# Settings for the monthly notebooks and scripts/run_monthly_review.py.
+# Copy to config_monthly.yaml (ignored by git) before adding keys, or leave the
+# keys empty and set FRED_API_KEY and the like in the environment.
+
+data:
+  start_date: "2010-01-01"
+  end_date: null            # null = today; only complete months are returned
+  freq: "M"
+
+features:
+  horizons: [1, 3, 6, 12]   # months
+  primary_horizon: 3
+  # No extra lags: the return and volatility windows already carry the history,
+  # and each lag adds a copy of every input to a sample of about 100 to 200 rows.
+  lags: []
+  return_lags: [1, 3, 12]
+  vol_windows: [3, 6, 12]
+  ma_window: 12
+  annualisation_factor: 3.4641   # sqrt(12)
+  yoy_periods: 12
+  include_intraday: false
+  horizon_unit: "m"
+
+cv:
+  initial_train_size: 60
+  step_size: 1
+  rolling_window: null      # null = expanding
+  holdout_months: 24
+
+sources:
+  lme_inventory: false
+  shfe_inventory: false
+  chile_supply: false
+  lme_cash_3m_basis: false  # needs lme_basis_csv for real history
+  lme_basis_csv: null
+
+cot:
+  enabled: false            # positioning is daily only
+
+fred:
+  api_key: null
+eia:
+  api_key: null
+alpha_vantage:
+  api_key: null
+bcch:
+  api_key: null

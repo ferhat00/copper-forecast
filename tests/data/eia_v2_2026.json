@@ -1,0 +1,11 @@
+{
+ "PET.WTTSTUS1.W": {"response": {"data": [
+  {"period": "2026-12-25", "series": "WTTSTUS1", "value": 1487856, "units": "MBBL"},
+  {"period": "2026-12-18", "series": "WTTSTUS1", "value": 1485573, "units": "MBBL"}
+ ]}},
+ "ELEC.SALES.US-IND.M": {"response": {"data": [
+  {"period": "2026-10", "sectorid": "IND", "sales": 88392.29108, "sales-units": "million kilowatt hours"},
+  {"period": "2026-09", "sectorid": "IND", "sales": 90704.06884, "sales-units": "million kilowatt hours"},
+  {"period": "2026-08", "sectorid": "IND", "sales": 93707.2495, "sales-units": "million kilowatt hours"}
+ ]}}
+}

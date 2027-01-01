@@ -68,9 +68,8 @@ CURATED_PREFIXES = (
     "lme_copper_inv", "shfe_copper_inv", "chile_cu_exports",
     # Macro / monetary backdrop
     "real_yield", "infl_be", "indpro_yoy",
-    "china_pmi", "china_mfg",
     # USD & cross-asset relative value
-    "dxy", "cny_usd", "gold_copper_ratio", "oil_copper_ratio",
+    "dxy", "usd_cny", "gold_copper_ratio", "oil_copper_ratio",
     "alu_copper_spread", "sp500_ret",
     # Cointegration error-correction terms (mean-reversion signal)
     "ect_",
@@ -424,8 +423,8 @@ def build_features(
     if "gold" in df.columns:
         series["gold_copper_ratio"] = df["gold"] / cp.replace(0, np.nan)
 
-    if "oil" in df.columns:
-        series["oil_copper_ratio"] = df["oil"] / cp.replace(0, np.nan)
+    if "oil_wti" in df.columns:
+        series["oil_copper_ratio"] = df["oil_wti"] / cp.replace(0, np.nan)
 
     if "aluminium" in df.columns:
         series["alu_copper_spread_pct"] = (df["aluminium"] - cp) / cp.replace(0, np.nan)
@@ -435,8 +434,8 @@ def build_features(
         for n in return_lags:
             series[f"dxy_ret_{n}{u}"] = np.log(df["dxy"] / df["dxy"].shift(n))
 
-    if "cny_usd" in df.columns:
-        series["cny_usd_level"] = df["cny_usd"]
+    if "usd_cny" in df.columns:
+        series["usd_cny_level"] = df["usd_cny"]
 
     if "sp500" in df.columns:
         for n in return_lags:
@@ -453,14 +452,10 @@ def build_features(
         for n in return_lags:
             series[f"real_yield_change_{n}{u}"] = df["real_yield_10y"].diff(n)
 
-    if "inflation_breakeven" in df.columns:
-        series["infl_be_level"] = df["inflation_breakeven"]
+    if "inflation_be_10y" in df.columns:
+        series["infl_be_level"] = df["inflation_be_10y"]
 
     # ── Monthly-only fundamental features (gracefully skipped if absent) ─────
-    if "china_pmi_nbs" in df.columns:
-        series["china_pmi_diffusion"] = df["china_pmi_nbs"] - 50.0
-    if "china_mfg_prod" in df.columns:
-        series["china_mfg_yoy"] = df["china_mfg_prod"].pct_change(yoy_periods)
     for inv_col in ("lme_copper_inv", "shfe_copper_inv"):
         if inv_col in df.columns:
             series[f"{inv_col}_chg_3"] = df[inv_col].pct_change(3)
@@ -578,6 +573,9 @@ def split_features_targets(
     feature_cols = [c for c in feats.columns if c not in target_cols]
 
     X = feats[feature_cols]
+    if "regime" in X.columns:
+        # A date too early to have a regime label is still a usable row.
+        X = X.assign(regime=X["regime"].fillna(-1))
     y_ret = feats[target_ret_col]
     y_price = feats[target_price_col]
 

@@ -79,7 +79,6 @@ market_tickers:
   t10y_yield:   "^TNX"        # 10-Year Treasury Note yield (global benchmark)
   t30y_yield:   "^TYX"        # 30-Year Treasury Bond yield
   # ── Commodity complex ────────────────────────────────────────────────────
-  lumber:       "LBS=F"       # Lumber — construction activity proxy
   wheat:        "ZW=F"        # Wheat — agri commodities move with energy costs
   corn:         "ZC=F"        # Corn — ethanol blend demand proxy
   # ── Shipping / freight ───────────────────────────────────────────────────

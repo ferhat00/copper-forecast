@@ -1,26 +1,44 @@
 """
 data_ingestion.py
 =================
-Downloads and harmonises raw price / macro data from:
-  - yfinance  (copper futures & spot ETF, base metals, copper miners, steel
-               producers, energy, currencies, equity indices, interest rates,
-               broad commodities, construction/industrial demand proxies,
-               energy-transition plays, and shipping / dry-bulk freight)
-  - FRED API  (industrial production, capacity utilisation, construction,
-               manufacturing orders, monetary policy, credit conditions,
-               inflation, trade, labour market, and commodity spot prices)
+Downloads and aligns the series the features are built from.
 
-The ``load_data`` entry point supports two output frequencies:
-  - ``freq="B"`` (default) — daily business-day calendar, backwards-compatible
-  - ``freq="M"`` — month-end calendar with rule-based aggregation
-    (last for prices/FX/equities/futures, mean for yields/spreads/rates,
-    pass-through for already-monthly macro series)
+Inputs (``load_data`` keeps the list short on purpose; add one only when
+``build_features`` or a model reads it):
+
+=================== ============================= ===============================
+column              source                        used for
+=================== ============================= ===============================
+copper_price        Yahoo HG=F ($/lb to $/t)      target, returns, volatility
+gold                Yahoo GC=F                    gold/copper ratio, ECT
+aluminium           Yahoo ALI=F (from 2014)       substitute-metal spread, ECT
+oil_wti             Yahoo CL=F                    oil/copper ratio, ECT
+dxy                 Yahoo DX-Y.NYB                dollar level and returns, ECT
+usd_cny             Yahoo USDCNY=X                yuan level, ECT
+sp500               Yahoo ^GSPC                   equity returns
+vix                 Yahoo ^VIX                    volatility forecasting
+indpro              FRED INDPRO (needs a key)     industrial production growth
+real_yield_10y      FRED DFII10 (needs a key)     real yield level and changes
+inflation_be_10y    FRED T10YIE (needs a key)     inflation breakeven
+commercial_net etc. CFTC contract 085692 (daily)  copper positioning
+=================== ============================= ===============================
+
+Alpha Vantage, EIA, exchange inventory, Chile export and futures-basis columns
+are loaded only when asked for.
+
+Every series is placed on the date it could first be known.  An input that is
+empty, has ended, or is too short is left out with a warning, a source that fails
+contributes nothing (never a made-up series), and ``load_data`` stops when the
+copper price itself is missing, stale or too short.
+
+``freq="B"`` (default) returns one row per copper trading day.  ``freq="M"``
+returns one row per complete month, dated at month end (last for prices, mean for
+yields and VIX).
 """
 
 from __future__ import annotations
 
 import logging
-import math
 from datetime import date, timedelta
 from typing import Optional
 from urllib.parse import quote_plus
@@ -35,154 +53,14 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 YFINANCE_TICKERS: dict[str, str] = {
-    # ── Target ───────────────────────────────────────────────────────────────
-    "copper_price":        "HG=F",        # COMEX copper front-month ($/lb → $/t)
-
-    # ── Precious metals (futures) ─────────────────────────────────────────────
-    "gold":                "GC=F",        # Gold futures ($/oz) — safe-haven / USD proxy
-    "silver":              "SI=F",        # Silver futures — industrial + safe-haven
-    "platinum":            "PL=F",        # Platinum futures — auto catalysts / industrial
-    "palladium":           "PA=F",        # Palladium futures — auto / supply-constrained
-
-    # ── Base metals (futures & ETFs) ─────────────────────────────────────────
-    "aluminium":           "ALI=F",       # CME Aluminium futures ($/t) — substitute metal
-    "base_metals_etf":     "DBB",         # Invesco DB Base Metals ETF (Al + Zn + Cu basket)
-    "copper_etf":          "CPER",        # US Copper Index Fund (spot Cu exposure)
-    "rare_earth":          "REMX",        # VanEck Rare Earth/Strategic Metals ETF
-
-    # ── Copper miners & diversified miners ───────────────────────────────────
-    "copper_miners_etf":   "COPX",        # Global X Copper Miners ETF (pure-play)
-    "metals_mining_etf":   "XME",         # SPDR S&P Metals & Mining ETF (broad)
-    "global_miners_etf":   "PICK",        # iShares MSCI Global Metals & Mining ETF
-    "fcx":                 "FCX",         # Freeport-McMoRan — world's largest public Cu miner
-    "scco":                "SCCO",        # Southern Copper Corp (Peru / Mexico operations)
-    "bhp":                 "BHP",         # BHP Group — Olympic Dam + Escondida
-    "rio":                 "RIO",         # Rio Tinto — Kennecott + Oyu Tolgoi
-    "vale":                "VALE",        # Vale S.A. — Cu + Ni (Brazil / global)
-    "teck":                "TECK",        # Teck Resources — QB2 (Canada/Chile)
-    "glencore":            "GLNCY",       # Glencore ADR — major Cu trader & miner
-    "anglo_american":      "NGLOY",       # Anglo American ADR — Los Bronces, Collahuasi
-    "antofagasta":         "ANFGF",       # Antofagasta plc OTC — pure-play Cu, Chile
-    "ivanhoe":             "IVN.TO",      # Ivanhoe Mines — Kamoa-Kakula (DRC)
-    "first_quantum":       "FM.TO",       # First Quantum Minerals — Cobre Panama
-    "lundin":              "LUNMF",       # Lundin Mining OTC — Chapada, Candelaria
-    "ero_copper":          "ERO",         # Ero Copper Corp — Brazil
-
-    # ── Steel & iron-ore complex (downstream Cu demand signal) ───────────────
-    "us_steel":            "X",           # US Steel Corp
-    "nucor":               "NUE",         # Nucor — largest US electric-arc steelmaker
-    "cleveland_cliffs":    "CLF",         # Cleveland-Cliffs — US steel + iron ore
-    "arcelormittal":       "MT",          # ArcelorMittal — global steel benchmark
-    "ternium":             "TX",          # Ternium — Latin America steel (overlaps Cu regions)
-
-    # ── Aluminium producers (substitute metal / energy cost signal) ──────────
-    "alcoa":               "AA",          # Alcoa Corporation
-
-    # ── Gold miners (risk-off / miner sentiment) ─────────────────────────────
-    "gold_miners_etf":     "GDX",         # VanEck Gold Miners ETF
-    "silver_etf":          "SLV",         # iShares Silver Trust
-
-    # ── Energy (input costs for mining & smelting) ───────────────────────────
-    "oil_wti":             "CL=F",        # WTI crude front-month ($/bbl)
-    "oil_brent":           "BZ=F",        # Brent crude ($/bbl) — global benchmark
-    "nat_gas":             "NG=F",        # Henry Hub natural gas — smelter energy cost
-    "heating_oil":         "HO=F",        # Heating oil / diesel — mining fleet fuel
-    "coal_arch":           "ARCH",        # Arch Resources — metallurgical coal
-    "coal_btu":            "BTU",         # Peabody Energy — thermal + met coal
-    "coal_amr":            "AMR",         # Alpha Metallurgical — hard coking coal (steel)
-
-    # ── Currencies — major ────────────────────────────────────────────────────
-    "dxy":                 "DX-Y.NYB",   # US Dollar Index (ICE) — primary Cu price driver
-    "eur_usd":             "EURUSD=X",   # Euro / USD
-    "gbp_usd":             "GBPUSD=X",   # British Pound / USD
-    "usd_jpy":             "USDJPY=X",   # USD / Japanese Yen — risk-on/off sentiment
-    "usd_chf":             "USDCHF=X",   # USD / Swiss Franc — safe-haven proxy
-
-    # ── Currencies — commodity & EM (supply-country & consumer-country FX) ───
-    "aud_usd":             "AUDUSD=X",   # Australian Dollar — major Cu & Au exporter
-    "nzd_usd":             "NZDUSD=X",   # New Zealand Dollar — commodity currency
-    "usd_cad":             "USDCAD=X",   # USD / Canadian Dollar — Teck, resources
-    "usd_cny":             "USDCNY=X",   # USD / Chinese Renminbi — #1 Cu consumer
-    "usd_cnh":             "USDCNH=X",   # USD / Offshore CNH — market-rate CNY
-    "usd_clp":             "USDCLP=X",   # USD / Chilean Peso — #1 Cu-producing nation
-    "usd_pen":             "USDPEN=X",   # USD / Peruvian Sol — #2 Cu-producing nation
-    "usd_zar":             "USDZAR=X",   # USD / South African Rand — mining economy
-    "usd_brl":             "USDBRL=X",   # USD / Brazilian Real — Vale, mining
-    "usd_mxn":             "USDMXN=X",  # USD / Mexican Peso — SCCO operations
-    "usd_nok":             "USDNOK=X",  # USD / Norwegian Krone — oil/commodity proxy
-    "usd_rub":             "USDRUB=X",  # USD / Russian Ruble — Norilsk Nickel signal
-
-    # ── Equity indices — global demand ────────────────────────────────────────
-    "sp500":               "^GSPC",       # S&P 500 — US economic health
-    "nasdaq":              "^IXIC",       # Nasdaq Composite — risk appetite
-    "shanghai":            "000001.SS",   # Shanghai Composite — China demand signal
-    "hang_seng":           "^HSI",        # Hang Seng — HK/China financial proxy
-    "ftse":                "^FTSE",       # FTSE 100 — UK + major miners (BHP, RIO, GLEN)
-    "dax":                 "^GDAXI",      # DAX — German industrial demand
-    "nikkei":              "^N225",       # Nikkei 225 — Japan industrial demand
-    "em_etf":              "EEM",         # iShares MSCI Emerging Markets ETF
-    "china_etf":           "FXI",         # iShares China Large-Cap ETF
-    "latam_etf":           "ILF",         # iShares Latin America 40 ETF (CL, PE, BR)
-
-    # ── Volatility / risk sentiment ───────────────────────────────────────────
-    "vix":                 "^VIX",        # CBOE VIX — near-term market fear gauge
-    "vix_3m":              "^VIX3M",      # 3-Month VIX — term structure of fear
-
-    # ── Interest rates (Treasury yields) ─────────────────────────────────────
-    "t3m_yield":           "^IRX",        # 3-Month T-Bill yield
-    "t5y_yield":           "^FVX",        # 5-Year Treasury yield
-    "t10y_yield":          "^TNX",        # 10-Year Treasury yield — global benchmark
-    "t30y_yield":          "^TYX",        # 30-Year Treasury yield
-
-    # ── Broad commodity indices ───────────────────────────────────────────────
-    "commodity_idx":       "DBC",         # Invesco DB Commodity Index
-    "gsci_etf":            "GSG",         # iShares S&P GSCI Commodity Index ETF
-    "lumber":              "LBS=F",       # Lumber futures — construction activity
-    "wheat":               "ZW=F",        # Wheat futures — agri / energy cost linkage
-    "corn":                "ZC=F",        # Corn futures — ethanol / energy linkage
-
-    # ── Construction & infrastructure demand ─────────────────────────────────
-    "homebuilders_etf":    "XHB",         # SPDR S&P Homebuilders ETF — wiring & plumbing
-    "construction_etf":    "PKB",         # Invesco Building & Construction ETF
-    "caterpillar":         "CAT",         # Caterpillar — mining & construction equipment
-
-    # ── Industrials (electrical & manufacturing Cu demand) ───────────────────
-    "industrials_etf":     "XLI",         # Industrial Select Sector SPDR ETF
-
-    # ── Energy transition (structural long-run Cu demand driver) ─────────────
-    "clean_energy_etf":    "ICLN",        # iShares Global Clean Energy ETF
-    "lithium_etf":         "LIT",         # Global X Lithium & Battery Tech ETF
-    "solar_etf":           "TAN",         # Invesco Solar ETF
-    "tesla":               "TSLA",        # Tesla — EV Cu intensity bellwether
-
-    # ── Shipping & dry-bulk freight ───────────────────────────────────────────
-    "dry_bulk_etf":        "BDRY",        # Breakwave Dry Bulk Shipping ETF (BDI proxy)
-    "star_bulk":           "SBLK",        # Star Bulk Carriers — Capesize dry bulk
-    "golden_ocean":        "GOGL",        # Golden Ocean Group — Capesize dry bulk
-    "genco":               "GNK",         # Genco Shipping & Trading — dry bulk
-    "eagle_bulk":          "EGLE",        # Eagle Bulk Shipping — Supramax dry bulk
-    "diana_shipping":      "DSX",         # Diana Shipping — dry bulk
-    "safe_bulkers":        "SB",          # Safe Bulkers — Panamax dry bulk
-    "zim":                 "ZIM",         # ZIM Integrated Shipping — container
-    "matson":              "MATX",        # Matson — Trans-Pacific container (US↔China)
-
-    # ── Additional miners, royalty & streaming ────────────────────────────────
-    "newmont":             "NEM",         # Newmont Corp — world's largest gold miner, Cu by-product
-    "wheaton":             "WPM",         # Wheaton Precious Metals — Cu/Au/Ag streaming royalties
-    "franco_nevada":       "FNV",         # Franco-Nevada — diversified royalty/streaming
-    "norilsk":             "NILSY",       # Norilsk Nickel ADR — world's #1 Ni + major Cu producer
-    "kinross":             "KGC",         # Kinross Gold — Cu+Au operations (Americas/Africa)
-    "agnico":              "AEM",         # Agnico Eagle — gold+copper miner
-
-    # ── Steel ─────────────────────────────────────────────────────────────────
-    "steel_etf":           "SLX",         # VanEck Steel ETF — pure-play steel industry
-
-    # ── Uranium / nuclear (long-run Cu grid demand) ───────────────────────────
-    "uranium_etf":         "URA",         # Global X Uranium ETF — nuclear energy transition
-    "uranium_miners":      "URNM",        # Sprott Uranium Miners ETF
-
-    # ── Broad commodity ───────────────────────────────────────────────────────
-    "commodity_broad2":    "PDBC",        # Invesco Optimum Yield Diversified Commodity ETF
+    "copper_price": "HG=F",      # COMEX front month, $/lb (converted to $/t)
+    "gold":         "GC=F",
+    "aluminium":    "ALI=F",
+    "oil_wti":      "CL=F",
+    "dxy":          "DX-Y.NYB",
+    "usd_cny":      "USDCNY=X",
+    "sp500":        "^GSPC",
+    "vix":          "^VIX",
 }
 
 # ---------------------------------------------------------------------------
@@ -193,19 +71,7 @@ YFINANCE_TICKERS: dict[str, str] = {
 # and spread columns take the monthly mean. Macro series that already arrive
 # at monthly frequency pass through (their value is preserved by ``last``).
 
-MONTHLY_AGG_MEAN: set[str] = {
-    # FRED yields, spreads, rates — mean smooths thin-day spikes
-    "real_yield_10y", "real_yield_5y",
-    "inflation_be_10y", "inflation_be_5y",
-    "yield_spread_10y2y", "yield_spread_10y3m",
-    "fed_funds_rate",
-    "hy_oas", "ig_oas",
-    "fin_conditions",
-    # yfinance Treasury-yield proxies (noisy intraday)
-    "t3m_yield", "t5y_yield", "t10y_yield", "t30y_yield",
-    # VIX-family — mean better captures the regime than the last day
-    "vix", "vix_3m",
-}
+MONTHLY_AGG_MEAN: set[str] = {"real_yield_10y", "inflation_be_10y", "vix"}
 
 
 def _resample_to_month_end(
@@ -241,158 +107,88 @@ def _resample_to_month_end(
     return out[df.columns]  # preserve original column order
 
 
-def _bd_lag_to_months(lag_bd: int) -> int:
-    """Convert a business-day publication lag to whole months (rounded up)."""
-    if lag_bd <= 0:
-        return 0
-    return max(1, math.ceil(lag_bd / 21))
-
-
 # ---------------------------------------------------------------------------
-# FRED publication lags
+# Release dates
 # ---------------------------------------------------------------------------
-# Maps each FRED series column name → number of *business days* to shift
-# the data forward before forward-filling to daily.  This prevents
-# look-ahead bias: a monthly series released ~30 business days after the
-# reference period must be shifted so models only see it after release.
-#
-# Categories:
-#   Monthly (≈ 30 BD lag) : INDPRO, CPI, TCU, unemployment, housing etc.
-#   Weekly  (≈  5 BD lag) : NFCI, EIA natural-gas/crude stocks.
-#   Daily   (   0 BD lag) : Breakeven yields, credit spreads, TIPS yields.
-FRED_PUBLICATION_LAGS: dict[str, int] = {
-    # Monthly releases — typically published 2–6 weeks after reference month
-    "indpro":              30,
-    "indpro_mfg":          30,
-    "capacity_util":       30,
-    "capacity_util_mfg":   30,
-    "housing_starts":      30,
-    "building_permits":    30,
-    "construction_spend":  35,
-    "res_construction":    35,
-    "mfg_employment":      5,    # released with NFP (~first Friday, ~5 BD lag)
-    "mfg_new_orders":      35,
-    "mfg_unfilled_orders": 35,
-    "durable_goods":       25,
-    "auto_sales":          5,
-    "us_m2":               30,
-    "unemployment":        5,    # released with NFP
-    "nonfarm_payrolls":    5,
-    "labor_force_part":    5,
-    "cpi":                 15,
-    "core_cpi":            15,
-    "ppi_all":             15,
-    "ppi_metals":          15,
-    "core_pce":            30,
-    "retail_sales":        15,
-    "consumer_sentiment":  10,
-    "inventory_sales":     45,
-    "trade_balance":       35,
-    "china_mfg_prod":      45,
-    "china_pmi_nbs":        2,    # NBS releases on the last day of the reference month
-    "copper_lme_monthly":  30,
-    # Weekly releases — typically published ~5 BD after reference week
-    "fin_conditions":      5,    # NFCI
-    "eia_gas_storage":     5,
-    "eia_crude_stocks":    5,
-    "eia_crude_prod":      5,
-    "eia_refinery_util":   5,
-    # EIA monthly electricity series
-    "eia_indl_elec_sales": 45,
-    "eia_comm_elec_sales": 45,
-    "eia_total_elec_sales":45,
-    "eia_total_elec_gen":  45,
-    # Alpha Vantage monthly (LME World Bank)
-    "av_copper":           45,
-    "av_aluminum":         45,
-    "av_zinc":             45,
-    "av_nickel":           45,
-    "av_lead":             45,
-    "av_tin":              45,
-    "av_iron_ore":         45,
-    "av_coal":             45,
-    "av_wti":              45,
-    "av_brent":            45,
-    "av_natural_gas":      45,
+# Business days between the END of the period an observation describes (the month
+# for monthly series, the observation date otherwise) and the first date it could
+# be known.  Set at or after the usual release day; a release delayed further, as
+# during a US government shutdown, is not modelled.  Series not listed are market
+# prices, known the same day.
+PUBLICATION_LAGS: dict[str, int] = {
+    "indpro":               15,   # Federal Reserve G.17, mid following month
+    "real_yield_10y":       1,    # H.15, next business day
+    "inflation_be_10y":     1,
+    "eia_gas_storage":      5,    # weekly reports, the following week
+    "eia_crude_stocks":     5,
+    "eia_crude_prod":       5,
+    "eia_refinery_util":    5,
+    "eia_indl_elec_sales":  45,   # Electric Power Monthly, about two months on
+    "eia_comm_elec_sales":  45,
+    "eia_total_elec_sales": 45,
+    "eia_total_elec_gen":   45,
+    "lme_copper_inv":       1,
+    "shfe_copper_inv":      1,
+    "chile_cu_exports":     30,
+    **{f"av_{name}": 30 for name in (
+        "copper", "aluminum", "zinc", "nickel", "lead", "tin",
+        "iron_ore", "coal", "wti", "brent", "natural_gas")},
 }
-# All other series not listed above are treated as daily (lag = 0).
-
 
 FRED_SERIES: dict[str, str] = {
-    # ── US Industrial Activity ────────────────────────────────────────────────
-    "indpro":              "INDPRO",          # Industrial Production Index (total)
-    "indpro_mfg":          "IPMAN",           # Industrial Production: Manufacturing
-    "capacity_util":       "TCU",             # Total Industry Capacity Utilization (%)
-    "capacity_util_mfg":   "MCUMFNS",         # Manufacturing Capacity Utilization (%)
-
-    # ── Construction & Real Estate (wiring, plumbing, HVAC = Cu demand) ──────
-    "housing_starts":      "HOUST",           # Total Housing Starts (1000s of units)
-    "building_permits":    "PERMIT",          # New Private Housing Permits
-    "construction_spend":  "TTLCONS",         # Total Construction Spending ($mn)
-    "res_construction":    "TLRESCONS",       # Residential Construction Spending ($mn)
-
-    # ── Manufacturing / Orders ────────────────────────────────────────────────
-    "mfg_employment":      "MANEMP",          # Manufacturing Employees (000s)
-    "mfg_new_orders":      "AMTMNO",          # Manufacturers' New Orders: Total ($mn)
-    "mfg_unfilled_orders": "AMTMUO",          # Manufacturers' Unfilled Orders ($mn)
-    "durable_goods":       "DGORDER",         # Durable Goods New Orders ($mn)
-
-    # ── Automotive (major Cu consumer — ~1.5 kg/ICE, ~4 kg/EV) ──────────────
-    "auto_sales":          "TOTALSA",         # Total Vehicle Sales (million SAAR)
-
-    # ── Monetary Policy & Money Supply ───────────────────────────────────────
-    "fed_funds_rate":      "FEDFUNDS",        # Federal Funds Effective Rate (%)
-    "us_m2":               "M2SL",            # M2 Money Supply ($ billions)
-
-    # ── Yields & Real Rates ───────────────────────────────────────────────────
-    "real_yield_10y":      "DFII10",          # 10Y TIPS Real Yield (%)
-    "real_yield_5y":       "DFII5",           # 5Y TIPS Real Yield (%)
-    "inflation_be_10y":    "T10YIE",          # 10Y Inflation Breakeven (%)
-    "inflation_be_5y":     "T5YIE",           # 5Y Inflation Breakeven (%)
-    "yield_spread_10y2y":  "T10Y2Y",          # 10Y–2Y Treasury Spread (yield curve)
-    "yield_spread_10y3m":  "T10Y3M",          # 10Y–3M Treasury Spread
-
-    # ── Credit Conditions ─────────────────────────────────────────────────────
-    "hy_oas":              "BAMLH0A0HYM2",    # ICE BofA High Yield OAS (credit stress)
-    "ig_oas":              "BAMLC0A0CM",      # ICE BofA Investment Grade OAS
-    "fin_conditions":      "NFCI",            # Chicago Fed National Financial Conditions Index
-
-    # ── Inflation / Prices ────────────────────────────────────────────────────
-    "cpi":                 "CPIAUCSL",        # CPI All Urban Consumers (SA)
-    "core_cpi":            "CPILFESL",        # Core CPI ex Food & Energy
-    "ppi_all":             "PPIACO",          # PPI All Commodities
-    "ppi_metals":          "PPICMM",          # PPI Metals & Metal Products
-    "core_pce":            "PCEPILFE",        # Core PCE Deflator
-
-    # ── Trade & USD ───────────────────────────────────────────────────────────
-    "trade_balance":       "BOPGSTB",         # Trade Balance: Goods & Services ($bn)
-    "usd_broad_index":     "DTWEXBGS",        # Trade Weighted USD Broad Index
-
-    # ── Labour Market ─────────────────────────────────────────────────────────
-    "unemployment":        "UNRATE",          # US Unemployment Rate (%)
-    "nonfarm_payrolls":    "PAYEMS",          # Nonfarm Payrolls (000s)
-    "labor_force_part":    "CIVPART",         # Civilian Labor Force Participation Rate (%)
-
-    # ── Consumer Demand ───────────────────────────────────────────────────────
-    "retail_sales":        "RSXFS",           # Advance Retail Sales ex Food Services ($mn)
-    "consumer_sentiment":  "UMCSENT",         # U of Michigan Consumer Sentiment Index
-
-    # ── Inventories ───────────────────────────────────────────────────────────
-    "inventory_sales":     "ISRATIO",         # Total Business Inventory-to-Sales Ratio
-
-    # ── Energy Spot Prices (FRED daily) ──────────────────────────────────────
-    "wti_spot":            "DCOILWTICO",      # WTI Crude Oil Spot Price ($/bbl)
-    "nat_gas_spot":        "DHHNGSP",         # Henry Hub Natural Gas Spot ($/MMBtu)
-
-    # ── Copper Price Reference (independent series) ───────────────────────────
-    "copper_lme_monthly":  "PCOPPUSDM",       # World Bank LME Copper Price (monthly, $/mt)
-
-    # ── China Activity (OECD via FRED) ────────────────────────────────────────
-    "china_mfg_prod":      "MANMM101CNM657S", # China Manufacturing Production Index (OECD)
-
-    # ── Activity / sentiment surveys (used by monthly model) ─────────────────
-    "china_pmi_nbs":       "CHNPMINDXM",      # NBS Mfg PMI diffusion index (~2005+)
+    "indpro":           "INDPRO",   # Industrial Production Index (monthly)
+    "real_yield_10y":   "DFII10",   # 10-year TIPS yield
+    "inflation_be_10y": "T10YIE",   # 10-year breakeven inflation
 }
+
+# An input has ended when its newest observation is older than this many calendar
+# days, by how often it reports.  Monthly allows for a release two months late.
+_MAX_AGE_DAYS = {"daily": 14, "weekly": 31, "monthly": 130}
+_MIN_OBSERVATIONS = 24
+# An input must be known on at least this share of the copper rows; one that
+# starts later would cut the rows before it from the feature matrix.
+_MIN_COVERAGE = 0.8
+_MIN_ROWS = {"B": 252, "M": 60}
+
+
+def _cadence(index: pd.DatetimeIndex) -> str:
+    if len(index) < 2:
+        return "daily"
+    spacing = index.to_series().diff().median().days
+    if spacing <= 4:
+        return "daily"
+    return "weekly" if spacing <= 10 else "monthly"
+
+
+def _as_released(observations: pd.Series, lag_bd: int) -> pd.Series:
+    """Re-date observations from the period they describe to their release date."""
+    obs = observations.dropna().sort_index()
+    if lag_bd == 0 or obs.empty:
+        return obs
+    period_end = obs.index
+    if _cadence(obs.index) == "monthly":
+        period_end = period_end + pd.offsets.MonthEnd(0)
+    obs.index = period_end + pd.offsets.BDay(lag_bd)
+    return obs[~obs.index.duplicated(keep="last")]
+
+
+def _input_problem(
+    observations: pd.Series, released: pd.Series, calendar: pd.DatetimeIndex
+) -> Optional[str]:
+    """Why this input must be left out, or None when it is usable."""
+    if observations.empty:
+        return "no observations"
+    age = (calendar[-1] - observations.index[-1]).days
+    if age > _MAX_AGE_DAYS[_cadence(observations.index)]:
+        return f"ended: last observation {observations.index[-1]:%Y-%m-%d}"
+    if len(observations) < _MIN_OBSERVATIONS:
+        return f"too short: {len(observations)} observations"
+    covered = (calendar >= released.index[0]).mean()
+    if covered < _MIN_COVERAGE:
+        return (f"too short: starts {observations.index[0]:%Y-%m-%d}, "
+                f"covering {covered:.0%} of the rows")
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Alpha Vantage — monthly LME / World Bank commodity prices
@@ -418,7 +214,7 @@ ALPHA_VANTAGE_COMMODITIES: dict[str, str] = {
 
 # ---------------------------------------------------------------------------
 # EIA — electricity & energy data relevant to copper demand / cost
-# (free API key; series IDs use EIA v1 dot-notation format)
+# (free API key; API v2 accepts these series IDs on its /seriesid/ route)
 # ---------------------------------------------------------------------------
 
 EIA_COPPER_SERIES: dict[str, str] = {
@@ -525,13 +321,13 @@ def fetch_fred(
         ISO date string.  Defaults to today.
     fred_api_key:
         FRED API key.  If *None* the function tries the environment variable
-        ``FRED_API_KEY``; if that is also absent it falls back to synthetic
-        random-walk placeholders (useful for offline testing).
+        ``FRED_API_KEY``.
 
     Returns
     -------
     pd.DataFrame
-        Daily FRED observations, forward-filled to daily frequency.
+        Observations at their reference dates.  Empty, or without a column, for
+        whatever could not be fetched.
     """
     import os
 
@@ -557,24 +353,14 @@ def fetch_fred(
                 except Exception as exc:
                     logger.warning("FRED: could not fetch %s — %s", sid, _mask_key(exc, key))
         except ImportError:
-            logger.warning("fredapi not installed; FRED data will be synthetic")
-            key = None
+            logger.warning("fredapi not installed; skipping FRED")
 
-    if not key or not frames:
-        logger.warning(
-            "No FRED API key supplied or fredapi unavailable. "
-            "Generating synthetic placeholder series."
-        )
-        idx = pd.date_range(start, end, freq="D")
-        rng = __import__("numpy").random.default_rng(42)
-        for col in series:
-            frames[col] = pd.Series(
-                rng.standard_normal(len(idx)).cumsum() + 100,
-                index=idx,
-                name=col,
-            )
+    if not key:
+        logger.warning("No FRED API key — skipping FRED series")
+    if not frames:
+        return pd.DataFrame()
 
-    df = pd.concat(frames.values(), axis=1)
+    df = pd.concat(frames.values(), axis=1, sort=True)
     df.index = pd.DatetimeIndex(df.index).tz_localize(None)
     return df
 
@@ -588,8 +374,7 @@ def fetch_alpha_vantage(
     """Download monthly commodity spot prices from Alpha Vantage.
 
     Uses the Alpha Vantage Physical Commodity API (COPPER, ALUMINUM, ZINC, …).
-    Free tier allows 25 requests/day; all series are monthly and forward-filled
-    to daily frequency.
+    Free tier allows 25 requests/day; all series are monthly.
 
     Parameters
     ----------
@@ -608,7 +393,7 @@ def fetch_alpha_vantage(
     Returns
     -------
     pd.DataFrame
-        Monthly observations forward-filled to daily frequency.
+        Monthly observations at their reference dates.
     """
     import os
     import time
@@ -671,7 +456,7 @@ def fetch_alpha_vantage(
     if not frames:
         return pd.DataFrame()
 
-    df = pd.concat(frames.values(), axis=1)
+    df = pd.concat(frames.values(), axis=1, sort=True)
     df.index = pd.DatetimeIndex(df.index).tz_localize(None)
     return df
 
@@ -684,8 +469,8 @@ def fetch_eia(
 ) -> pd.DataFrame:
     """Download energy / electricity series from the EIA API.
 
-    Uses the EIA v1 series endpoint (``/series/?series_id=…``).  Weekly and
-    monthly series are both accepted; all are forward-filled to daily.
+    Uses the EIA API v2 ``/seriesid/`` route.  Weekly and monthly series are
+    both accepted.
 
     Parameters
     ----------
@@ -704,7 +489,7 @@ def fetch_eia(
     Returns
     -------
     pd.DataFrame
-        Forward-filled daily observations.
+        Observations at their reference dates.
     """
     import os
 
@@ -724,37 +509,23 @@ def fetch_eia(
         logger.warning("No EIA API key — skipping EIA fetch")
         return pd.DataFrame()
 
-    base_url = "https://api.eia.gov/series/"
+    base_url = "https://api.eia.gov/v2/seriesid/"
     frames: dict[str, pd.Series] = {}
 
     for col, sid in series.items():
         try:
-            resp = requests.get(
-                base_url,
-                params={"api_key": key, "series_id": sid},
-                timeout=15,
-            )
+            resp = requests.get(base_url + sid, params={"api_key": key}, timeout=15)
             resp.raise_for_status()
-            payload = resp.json()
+            rows = resp.json().get("response", {}).get("data") or []
 
-            if "series" not in payload or not payload["series"]:
-                logger.warning("EIA %s: no series in response", sid)
-                continue
-
-            raw_data = payload["series"][0]["data"]  # [[period, value], …]
             records = []
-            for period, value in raw_data:
-                if value is None:
-                    continue
-                # EIA periods: monthly "YYYYMM", weekly "YYYYMMDD" or "YYYY-MM-DD"
-                p = str(period)
-                if len(p) == 6:          # monthly: "202401"
-                    dt = pd.to_datetime(p, format="%Y%m")
-                elif len(p) == 8:        # weekly/daily compact: "20240101"
-                    dt = pd.to_datetime(p, format="%Y%m%d")
-                else:
-                    dt = pd.to_datetime(p)
-                records.append((dt, float(value)))
+            for row in rows:
+                # Petroleum and gas routes name the figure "value"; the
+                # electricity routes name it after the measure.
+                value = next((row[k] for k in ("value", "sales", "generation")
+                              if row.get(k) is not None), None)
+                if value is not None:
+                    records.append((pd.to_datetime(row["period"]), float(value)))
 
             if not records:
                 logger.warning("EIA %s: no usable records", sid)
@@ -772,7 +543,7 @@ def fetch_eia(
     if not frames:
         return pd.DataFrame()
 
-    df = pd.concat(frames.values(), axis=1)
+    df = pd.concat(frames.values(), axis=1, sort=True)
     df.index = pd.DatetimeIndex(df.index).tz_localize(None)
     return df
 
@@ -906,8 +677,7 @@ def fetch_comex_copper_basis(
     Assembles a genuine traded carry from individual COMEX copper contracts on
     Yahoo Finance.  IMPORTANT: Yahoo serves only a shallow window of per-contract
     history (often a few weeks per contract), so in practice this populates only
-    the recent period — callers fall back to a CSV or synthetic basis for the
-    deep historical backtest.  Returns an empty DataFrame on any failure.
+    the recent period.  Returns an empty DataFrame on any failure.
     """
     if end is None:
         end = date.today().isoformat()
@@ -958,7 +728,7 @@ def fetch_lme_cash_3m(
         curve's own implied return to the 3-month point, and the input to
         :class:`src.models.FuturesBasisBenchmark`.
 
-    Resolution order (graceful degradation, matching the rest of this module):
+    Resolution order:
       1. ``csv_path`` — a user-supplied CSV with a date index and ``cash`` +
          ``three_month`` (aliases ``spot`` / ``p3m`` / ``3m``) columns.  Use
          this to drop in a real licensed LME feed.
@@ -966,13 +736,10 @@ def fetch_lme_cash_3m(
          individual COMEX copper (HG) contracts via :func:`fetch_comex_copper_basis`.
          Yahoo serves only a shallow window of per-contract history, so this
          usually populates the recent period only.
-      3. Synthetic AR(1) placeholder — a small mean-reverting basis so the
-         pipeline and the futures-basis benchmark run end-to-end offline.  It is
-         clearly logged as synthetic and must NOT drive live trading signals.
 
-    A genuine free deep-history copper cash-and-3-month curve is not publicly
-    available, so for the historical backtest this falls back to the synthetic
-    placeholder unless ``csv_path`` (a licensed feed) is supplied.
+    With neither, the result is empty.  A free deep-history copper
+    cash-and-3-month curve is not publicly available, so a historical backtest of
+    the basis needs ``csv_path`` (a licensed feed).
 
     Parameters
     ----------
@@ -981,13 +748,11 @@ def fetch_lme_cash_3m(
     csv_path:
         Optional path to a real cash / 3-month CSV (see above).
     try_comex:
-        If True (default), attempt the real COMEX futures-curve basis before the
-        synthetic fallback.  Set False to skip the network call (e.g. in tests).
+        If True (default), attempt the COMEX futures-curve basis.  Set False to
+        skip the network call.
     tenor_months:
         Deferred-leg tenor for the COMEX curve basis (~3 months).
     """
-    import numpy as np
-
     if end is None:
         end = date.today().isoformat()
 
@@ -1021,31 +786,13 @@ def fetch_lme_cash_3m(
             if comex is not None and int(comex["copper_basis_pct"].notna().sum()) >= 5:
                 logger.info("Copper basis: using real COMEX futures curve (%d dates)", len(comex))
                 return comex
-            logger.warning("COMEX copper basis unavailable/too shallow; falling back to synthetic")
+            logger.warning("COMEX copper basis unavailable or too shallow")
         except Exception as exc:
-            logger.warning("COMEX copper basis failed (%s); falling back to synthetic", exc)
+            logger.warning("COMEX copper basis failed (%s)", exc)
 
-    # 3) Synthetic AR(1) placeholder --------------------------------------
-    logger.warning(
-        "Copper basis: no real feed available — generating a SYNTHETIC basis "
-        "(do NOT use for live signals). Pass csv_path / lme_basis_csv for real data."
-    )
-    idx = pd.bdate_range(start, end)
-    n = len(idx)
-    if n == 0:
-        return pd.DataFrame(columns=["copper_cash_3m_spread", "copper_basis_pct"])
-    rng = np.random.default_rng(20240601)
-    phi, mu, sigma = 0.97, 0.0, 0.004        # mean-reverting basis, ~0.4% std
-    b = np.empty(n)
-    b[0] = mu
-    eps = rng.standard_normal(n) * sigma * np.sqrt(1.0 - phi ** 2)
-    for t in range(1, n):
-        b[t] = mu + phi * (b[t - 1] - mu) + eps[t]
-    basis_pct = pd.Series(b, index=idx, name="copper_basis_pct")
-    spread = (basis_pct * 9000.0).rename("copper_cash_3m_spread")   # nominal $/t
-    out = pd.concat([spread, basis_pct], axis=1)
-    out.index = pd.DatetimeIndex(out.index).tz_localize(None)
-    return out
+    logger.warning("Copper basis: no real feed available; leaving it out. "
+                   "Pass csv_path / lme_basis_csv for one.")
+    return pd.DataFrame()
 
 
 def fetch_chile_copper_exports(
@@ -1130,165 +877,122 @@ def load_data(
     include_lme_basis: bool = False,
     lme_basis_csv: Optional[str] = None,
     monthly_agg_overrides: Optional[dict[str, str]] = None,
+    min_rows: Optional[int] = None,
 ) -> pd.DataFrame:
-    """Fetch all data sources and return a single aligned DataFrame.
-
-    Steps:
-    1. Download yfinance price data.
-    2. Download FRED macro data.
-    3. Optionally download Alpha Vantage LME metals / commodity prices.
-    4. Optionally download EIA electricity & energy supply data.
-    5. Optionally download COT positioning data.
-    6. Outer-join on date index; forward-fill up to 5 days; drop remaining NaN rows.
-    7. Ensure index is sorted ascending.
+    """Fetch the inputs and return them as known on each row's date.
 
     Parameters
     ----------
     start:
-        Training window start date (ISO format).
+        First row (ISO date).
     end:
-        Training window end date.  Defaults to today.
-    fred_api_key:
-        Optional FRED API key.
+        Data are taken from before this date.  Defaults to today.
+    fred_api_key, alpha_vantage_api_key, eia_api_key:
+        Keys for those sources; each is skipped without one (FRED also reads
+        ``FRED_API_KEY``).
     include_cot:
-        If True, attempt to download COT positioning data.
+        Add CFTC copper positioning (daily only, no key needed).
     nasdaq_api_key:
-        Optional Nasdaq Data Link API key for COT data.
-    alpha_vantage_api_key:
-        Optional Alpha Vantage API key for LME base-metals monthly prices.
-        Falls back to ``ALPHA_VANTAGE_API_KEY`` env var.
-    eia_api_key:
-        Optional EIA API key for electricity and energy supply series.
-        Falls back to ``EIA_API_KEY`` env var.
+        Ignored: positioning now comes from the CFTC directly.  Still accepted so
+        saved notebooks keep running.
+    min_rows:
+        Stop with an error below this many rows (default 252 daily, 60 monthly).
 
     Returns
     -------
     pd.DataFrame
-        Combined DataFrame with daily frequency and all available columns.
+        One row per copper trading day, or per complete month.
+
+    Raises
+    ------
+    ValueError
+        If the copper price is missing or stale, or there are too few rows.
     """
     if freq not in {"B", "M"}:
         raise ValueError(f"freq must be 'B' (business-daily) or 'M' (monthly); got {freq!r}")
+    window_end = pd.Timestamp(end) if end else pd.Timestamp(date.today())
+    # Early observations so the first rows already have a released value.
+    warmup = (pd.Timestamp(start) - pd.DateOffset(months=4)).date().isoformat()
 
-    # Pick lag conversion: business days for daily output, months for monthly
-    def _lag(col: str) -> int:
-        bd = FRED_PUBLICATION_LAGS.get(col, 0)
-        return _bd_lag_to_months(bd) if freq == "M" else bd
+    market = fetch_yfinance(start=start, end=end)
+    market = market.loc[market.index < window_end].sort_index()
+    if "copper_price" not in market.columns or market["copper_price"].dropna().empty:
+        raise ValueError("load_data: no copper price from Yahoo (HG=F)")
+    copper = market["copper_price"].dropna()
+    calendar = copper.index
+    _log_series("copper_price", copper)
+    stale = (window_end - calendar[-1]).days
+    if stale > _MAX_AGE_DAYS["daily"]:
+        raise ValueError(
+            f"load_data: copper price ends {calendar[-1]:%Y-%m-%d}, "
+            f"{stale} days before {window_end:%Y-%m-%d}")
 
-    yf_df = fetch_yfinance(start=start, end=end)
-    fred_df = fetch_fred(start=start, end=end, fred_api_key=fred_api_key)
-
-    if freq == "M":
-        # Resample yfinance prices first, then build the master month-end calendar
-        yf_master = _resample_to_month_end(yf_df, overrides=monthly_agg_overrides)
-        master_idx = yf_master.index
-        # FRED series may already be monthly-stamped on awkward dates — align to ME
-        fred_master = _resample_to_month_end(fred_df, overrides=monthly_agg_overrides)
-        fred_master = fred_master.reindex(master_idx, method="ffill")
-    else:
-        master_idx = yf_df.index
-        yf_master = yf_df
-        fred_master = fred_df.reindex(master_idx, method="ffill")
-
-    for col in fred_master.columns:
-        lag = _lag(col)
-        if lag > 0:
-            fred_master[col] = fred_master[col].shift(lag)
-
-    df = pd.concat([yf_master, fred_master], axis=1)
-
-    # Alpha Vantage: LME / World Bank monthly commodity prices
+    sources = [fetch_fred(start=warmup, end=end, fred_api_key=fred_api_key)]
     if alpha_vantage_api_key:
-        av_df = fetch_alpha_vantage(start=start, end=end, api_key=alpha_vantage_api_key)
-        if not av_df.empty:
-            if freq == "M":
-                av_aligned = _resample_to_month_end(av_df, overrides=monthly_agg_overrides)
-                av_aligned = av_aligned.reindex(master_idx, method="ffill")
-            else:
-                av_aligned = av_df.reindex(master_idx, method="ffill")
-            for col in av_aligned.columns:
-                lag = _lag(col)
-                if lag > 0:
-                    av_aligned[col] = av_aligned[col].shift(lag)
-            df = pd.concat([df, av_aligned], axis=1)
-            logger.info("Alpha Vantage data integrated: %d columns added", av_aligned.shape[1])
-    else:
-        av_df = pd.DataFrame()
-
-    # EIA: electricity consumption & energy supply series
+        sources.append(fetch_alpha_vantage(start=warmup, end=end, api_key=alpha_vantage_api_key))
     if eia_api_key:
-        eia_df = fetch_eia(start=start, end=end, api_key=eia_api_key)
-        if not eia_df.empty:
-            if freq == "M":
-                eia_aligned = _resample_to_month_end(eia_df, overrides=monthly_agg_overrides)
-                eia_aligned = eia_aligned.reindex(master_idx, method="ffill")
-            else:
-                eia_aligned = eia_df.reindex(master_idx, method="ffill")
-            for col in eia_aligned.columns:
-                lag = _lag(col)
-                if lag > 0:
-                    eia_aligned[col] = eia_aligned[col].shift(lag)
-            df = pd.concat([df, eia_aligned], axis=1)
-            logger.info("EIA data integrated: %d columns added", eia_aligned.shape[1])
-    else:
-        eia_df = pd.DataFrame()
-
-    # LME copper cash-to-3-month basis (futures term structure) — market data,
-    # so no publication lag; works for both daily and monthly output.
+        sources.append(fetch_eia(start=warmup, end=end, api_key=eia_api_key))
     if include_lme_basis:
-        basis_df = fetch_lme_cash_3m(start=start, end=end, csv_path=lme_basis_csv)
-        if not basis_df.empty:
-            if freq == "M":
-                basis_aligned = _resample_to_month_end(basis_df, overrides=monthly_agg_overrides)
-                basis_aligned = basis_aligned.reindex(master_idx, method="ffill")
-            else:
-                basis_aligned = basis_df.reindex(master_idx, method="ffill")
-            df = pd.concat([df, basis_aligned], axis=1)
-            logger.info("LME cash-3M basis integrated: %d columns added", basis_aligned.shape[1])
-
-    # COT positioning data (skipped for monthly — daily-only signal)
-    if include_cot and freq == "B":
-        try:
-            from src.cot_data import align_cot_to_daily, fetch_cot_data
-            cot = fetch_cot_data(start=start, end=end, api_key=nasdaq_api_key)
-            cot_daily = align_cot_to_daily(cot, df.index)
-            df = pd.concat([df, cot_daily], axis=1)
-            logger.info("COT data integrated: %d columns added", cot_daily.shape[1])
-        except Exception as exc:
-            logger.warning("COT data unavailable: %s", exc)
-
-    # Monthly-only optional sources
+        sources.append(fetch_lme_cash_3m(start=start, end=end, csv_path=lme_basis_csv))
     if freq == "M":
-        for inv_flag, exch in (
-            (include_lme_inventory, "lme"),
-            (include_shfe_inventory, "shfe"),
-        ):
-            if not inv_flag:
-                continue
-            inv_df = fetch_metal_inventory(metal="copper", exchange=exch, start=start, end=end)
-            if inv_df.empty:
-                continue
-            inv_monthly = _resample_to_month_end(inv_df).reindex(master_idx, method="ffill")
-            df = pd.concat([df, inv_monthly], axis=1)
-            logger.info("%s inventory integrated: %d columns added", exch.upper(), inv_monthly.shape[1])
-
+        for wanted, exchange in ((include_lme_inventory, "lme"), (include_shfe_inventory, "shfe")):
+            if wanted:
+                sources.append(fetch_metal_inventory(
+                    metal="copper", exchange=exchange, start=warmup, end=end))
         if include_chile_supply:
-            chile_df = fetch_chile_copper_exports(start=start, end=end, bcch_api_key=bcch_api_key)
-            if not chile_df.empty:
-                chile_monthly = _resample_to_month_end(chile_df).reindex(master_idx, method="ffill")
-                # Apply a 1-month publication lag (BCCh releases ~3-4 weeks after month-end)
-                chile_monthly = chile_monthly.shift(1)
-                df = pd.concat([df, chile_monthly], axis=1)
-                logger.info("BCCh Chile supply integrated: %d columns added", chile_monthly.shape[1])
+            sources.append(fetch_chile_copper_exports(
+                start=warmup, end=end, bcch_api_key=bcch_api_key))
 
-    df = df.sort_index()
-    if freq == "B":
-        df = df.ffill(limit=5)
-    else:
-        # Monthly: bridge isolated NaN months but don't paper over multi-month gaps
+    # Daily frame on copper's trading days.  A market gap is bridged for up to a
+    # week; the target itself is never filled.
+    filled = market.ffill(limit=5)
+    columns: dict[str, pd.Series] = {"copper_price": copper}
+    inputs = [(col, market[col], filled[col]) for col in market.columns if col != "copper_price"]
+    for frame in sources:
+        inputs += [(col, frame[col], None) for col in frame.columns]
+
+    for col, raw, on_market_days in inputs:
+        observations = raw.dropna().sort_index()
+        released = _as_released(observations, PUBLICATION_LAGS.get(col, 0))
+        _log_series(col, observations)
+        problem = _input_problem(observations, released, calendar)
+        if problem:
+            logger.warning("load_data: leaving out %s (%s)", col, problem)
+        elif on_market_days is not None:
+            columns[col] = on_market_days.loc[calendar]
+        else:
+            columns[col] = released.reindex(calendar, method="ffill")
+
+    if include_cot and freq == "B":
+        from src.cot_data import align_cot_to_daily, fetch_cot_data
+        cot = fetch_cot_data(start=warmup, end=end)
+        if not cot.empty:
+            observations = cot["noncommercial_net"].dropna()
+            _log_series("positioning", observations)
+            aligned = align_cot_to_daily(cot, calendar)
+            problem = _input_problem(
+                observations, aligned["noncommercial_net"].dropna(), calendar)
+            if problem:
+                logger.warning("load_data: leaving out positioning (%s)", problem)
+            else:
+                columns.update(aligned.items())
+
+    df = pd.DataFrame(columns, index=calendar)
+    if freq == "M":
+        df = _resample_to_month_end(df, overrides=monthly_agg_overrides)
+        df = df.loc[df.index < window_end].dropna(subset=["copper_price"])
+        # Bridge an isolated empty month, never a longer gap.
         df = df.ffill(limit=2)
 
-    # Drop rows where the target is still NaN
-    df = df.dropna(subset=["copper_price"])
+    minimum = _MIN_ROWS[freq] if min_rows is None else min_rows
+    if len(df) < minimum:
+        raise ValueError(f"load_data: {len(df)} rows, fewer than the minimum of {minimum}")
 
-    logger.info("Combined dataset (%s): %d rows × %d columns", freq, *df.shape)
+    logger.info("Combined dataset (%s): %d rows × %d columns, %s to %s",
+                freq, *df.shape, df.index[0].date(), df.index[-1].date())
     return df
+
+
+def _log_series(name: str, observations: pd.Series) -> None:
+    last = f"{observations.index[-1]:%Y-%m-%d}" if len(observations) else "never"
+    logger.info("load_data: %s: %d rows, last %s", name, len(observations), last)

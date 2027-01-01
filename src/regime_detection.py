@@ -7,16 +7,15 @@ Identifies latent market states (e.g. bull / bear / sideways) from
 observable features like returns, volatility, and price z-score.
 Regime labels are added as categorical features for downstream models.
 
-Important
----------
-The HMM must be refit at each cross-validation fold to prevent look-ahead
-bias.  Use ``fit()`` on training data only, then ``predict()`` on both
-training and test data.
+Labels use past data only: each date's label comes from a model fitted on the
+rows before its block, filtered (never smoothed) up to that date.  A label
+therefore does not change when later data arrive.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 import numpy as np
@@ -24,11 +23,19 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REGIME_FEATURES = [
-    "copper_ret_1d",
-    "copper_vol_22d",
-    "copper_zscore_200d",
-]
+
+def default_regime_features(columns) -> list[str]:
+    """The one-step return, middle volatility window and z-score in ``columns``.
+
+    Works for daily (``..._22d``) and monthly (``..._6m``) names.  The return
+    comes first because regimes are ordered by its mean.
+    """
+    returns = [c for c in columns if re.fullmatch(r"copper_ret_1[dm]", c)]
+    vols = sorted(
+        (c for c in columns if re.fullmatch(r"copper_vol_\d+[dm]", c)),
+        key=lambda c: int(re.search(r"\d+", c).group()))
+    zscores = [c for c in columns if re.fullmatch(r"copper_zscore_\d+[dm]", c)]
+    return returns[:1] + vols[len(vols) // 2:][:1] + zscores[:1]
 
 
 class RegimeDetector:
@@ -39,7 +46,8 @@ class RegimeDetector:
     n_regimes:
         Number of hidden states (default 3: bear / sideways / bull).
     features:
-        Column names to use as observable features for the HMM.
+        Column names to use as observable features for the HMM.  None picks
+        them with :func:`default_regime_features`.
     random_state:
         Random seed for reproducibility.
     """
@@ -51,98 +59,86 @@ class RegimeDetector:
         random_state: int = 42,
     ) -> None:
         self.n_regimes = n_regimes
-        self.features = features or DEFAULT_REGIME_FEATURES
+        self.features = features
         self.random_state = random_state
-        self._model = None
-        self._label_map: Optional[dict[int, int]] = None
+        self._train: Optional[pd.DataFrame] = None
 
     def fit(self, X: pd.DataFrame) -> "RegimeDetector":
-        """Fit the HMM on training data.
+        """Choose the features and remember the training rows.
 
         Parameters
         ----------
         X:
-            Feature matrix; must contain columns listed in ``self.features``.
+            Feature matrix; must contain the regime features.
 
         Returns
         -------
         self
         """
+        wanted = self.features or default_regime_features(X.columns)
+        avail = [f for f in wanted if f in X.columns]
+        if not avail:
+            raise ValueError(f"None of the regime features {wanted} found in X columns")
+        train = X[avail].dropna()
+        if len(train) < self.n_regimes * 20:
+            raise ValueError(
+                f"Too few observations ({len(train)}) for {self.n_regimes} regimes"
+            )
+        self._used_features = avail
+        self._train = train
+        return self
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        """Label each row of ``X`` from that row and earlier ones only.
+
+        Rows in ``X`` after the training window also see the training rows as
+        history.
+
+        Returns
+        -------
+        pd.Series
+            Regime labels (0 = most bearish, N-1 = most bullish); NaN where input
+            features are NaN or there is too little history to fit.
+        """
+        if self._train is None:
+            raise RuntimeError("RegimeDetector has not been fitted yet")
+
+        history = X[self._used_features].dropna()
+        if len(history) and history.index[0] > self._train.index[-1]:
+            history = pd.concat([self._train, history])
+        return self._walk_forward(history).reindex(X.index)
+
+    def _walk_forward(self, history: pd.DataFrame) -> pd.Series:
         try:
             from hmmlearn.hmm import GaussianHMM
         except ImportError as exc:
             raise ImportError("hmmlearn is required for RegimeDetector") from exc
 
-        avail = [f for f in self.features if f in X.columns]
-        if not avail:
-            raise ValueError(
-                f"None of the regime features {self.features} found in X columns"
+        obs = history.to_numpy(float)
+        labels = np.full(len(obs), np.nan)
+        first = self.n_regimes * 20
+        # Refit yearly on monthly rows and quarterly on daily ones.  Blocks are
+        # counted from the first row, so later data never move them.
+        spacing = history.index.to_series().diff().iloc[1:first].median()
+        block = 12 if pd.notna(spacing) and spacing.days > 20 else 63
+
+        for start in range(first, len(obs), block):
+            model = GaussianHMM(
+                n_components=self.n_regimes,
+                covariance_type="full",
+                n_iter=100,
+                random_state=self.random_state,
+                tol=1e-4,
             )
-        self._used_features = avail
+            model.fit(obs[:start])
+            states = _filtered_states(model, obs[:start + block])
+            past = states[:start]
+            means = [obs[:start][past == k, 0].mean() if (past == k).any() else 0.0
+                     for k in range(self.n_regimes)]
+            rank = np.argsort(np.argsort(means, kind="stable"), kind="stable")
+            labels[start:start + block] = rank[states[start:]]
 
-        obs = X[avail].dropna().values
-        if len(obs) < self.n_regimes * 10:
-            raise ValueError(
-                f"Too few observations ({len(obs)}) for {self.n_regimes} regimes"
-            )
-
-        self._model = GaussianHMM(
-            n_components=self.n_regimes,
-            covariance_type="full",
-            n_iter=100,
-            random_state=self.random_state,
-            tol=1e-4,
-        )
-        self._model.fit(obs)
-
-        # Build label map: sort regimes by ascending mean of the first
-        # feature (copper_ret_1d) so that regime 0 = bearish, N = bullish
-        raw_labels = self._model.predict(obs)
-        ret_col_idx = 0  # first feature is typically copper_ret_1d
-        means = {}
-        for state in range(self.n_regimes):
-            mask = raw_labels == state
-            if mask.any():
-                means[state] = obs[mask, ret_col_idx].mean()
-            else:
-                means[state] = 0.0
-
-        sorted_states = sorted(means, key=means.get)
-        self._label_map = {old: new for new, old in enumerate(sorted_states)}
-
-        logger.info(
-            "RegimeDetector: fitted %d regimes on %d observations (%d features)",
-            self.n_regimes, len(obs), len(avail),
-        )
-        return self
-
-    def predict(self, X: pd.DataFrame) -> pd.Series:
-        """Predict regime labels for the given feature matrix.
-
-        Parameters
-        ----------
-        X:
-            Feature matrix (may include training or test data).
-
-        Returns
-        -------
-        pd.Series
-            Integer regime labels (0 = most bearish, N-1 = most bullish),
-            NaN where input features are NaN.
-        """
-        if self._model is None:
-            raise RuntimeError("RegimeDetector has not been fitted yet")
-
-        labels = pd.Series(np.nan, index=X.index, dtype=float)
-        mask = X[self._used_features].notna().all(axis=1)
-        obs = X.loc[mask, self._used_features].values
-
-        if len(obs) > 0:
-            raw = self._model.predict(obs)
-            mapped = np.array([self._label_map[r] for r in raw], dtype=float)
-            labels.loc[mask] = mapped
-
-        return labels
+        return pd.Series(labels, index=history.index)
 
     def add_regime_features(self, X: pd.DataFrame) -> pd.DataFrame:
         """Add regime label and one-hot dummies to the feature matrix.
@@ -155,10 +151,11 @@ class RegimeDetector:
         Returns
         -------
         pd.DataFrame
-            ``X`` augmented with ``regime`` (int) and one-hot columns
+            ``X`` augmented with ``regime`` (-1 = unknown) and one-hot columns
             ``regime_0``, ``regime_1``, etc.
         """
-        regime = self.predict(X)
+        # -1, not NaN, so rows without a label are not dropped downstream.
+        regime = self.predict(X).fillna(-1)
         X_aug = X.copy()
         X_aug["regime"] = regime
 
@@ -166,3 +163,24 @@ class RegimeDetector:
             X_aug[f"regime_{i}"] = (regime == i).astype(float)
 
         return X_aug
+
+
+def _filtered_states(model, obs: np.ndarray) -> np.ndarray:
+    """Most likely state at each row given the rows up to it.
+
+    ``hmmlearn``'s ``predict`` and ``predict_proba`` both read the whole
+    sequence, so the forward pass is done here.
+    """
+    log_emission = model._compute_log_likelihood(obs)
+    belief = model.startprob_
+    states = np.empty(len(obs), dtype=int)
+    for t, row in enumerate(log_emission):
+        if t:
+            belief = belief @ model.transmat_
+        emission = np.exp(row - row.max())
+        belief = belief * emission
+        total = belief.sum()
+        # Every reachable state ruled out: fall back to the emission alone.
+        belief = belief / total if total > 0 else emission
+        states[t] = int(belief.argmax())
+    return states

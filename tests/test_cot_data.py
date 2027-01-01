@@ -1,58 +1,53 @@
 """
 tests/test_cot_data.py
 ======================
-Unit tests for COT data ingestion and alignment.
+Copper positioning from the CFTC.
+
+Intent (the repair task): read contract 085692, not gold's 088691, use each
+Tuesday count only after its Friday release, and never replace a failed source
+with made-up series.  The rows in tests/data are the CFTC's own reports for
+085692, 2015-09 to 2020-12.
 """
 
 from __future__ import annotations
 
-import numpy as np
+import json
+from pathlib import Path
+
 import pandas as pd
-import pytest
-import sys
-import os
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from src.cot_data import align_cot_to_daily, parse_cot_rows, release_dates
 
-from src.cot_data import _synthetic_cot, align_cot_to_daily
+ROWS = json.loads(
+    (Path(__file__).resolve().parent / "data" / "cftc_085692_2015_2020.json").read_text())
 
 
-class TestCOTData:
-    def test_synthetic_cot_shape(self):
-        cot = _synthetic_cot("2020-01-01", "2021-01-01")
-        assert isinstance(cot, pd.DataFrame)
-        assert len(cot) > 0
-        for col in ["commercial_net", "noncommercial_net", "open_interest", "spec_ratio"]:
-            assert col in cot.columns
+def test_net_positions_from_the_reports():
+    cot = parse_cot_rows(ROWS)
+    row = next(r for r in ROWS if r["report_date_as_yyyy_mm_dd"].startswith("2019-06-18"))
+    net = int(row["noncomm_positions_long_all"]) - int(row["noncomm_positions_short_all"])
 
-    def test_align_to_daily_ffill(self):
-        """Weekly COT data should be forward-filled to daily frequency."""
-        # Create weekly data
-        weekly_idx = pd.date_range("2020-01-03", periods=10, freq="W-FRI")
-        cot = pd.DataFrame({
-            "commercial_net": range(10),
-            "noncommercial_net": range(10, 20),
-        }, index=weekly_idx)
+    assert net == -24097
+    assert cot.loc["2019-06-18", "noncommercial_net"] == net
+    assert cot.loc["2019-06-18", "spec_ratio"] == net / int(row["open_interest_all"])
 
-        # Create daily index
-        daily_idx = pd.date_range("2020-01-02", periods=60, freq="B")
 
-        aligned = align_cot_to_daily(cot, daily_idx)
-        assert len(aligned) == len(daily_idx)
-        assert aligned.index.equals(daily_idx)
+def test_a_count_is_used_from_the_business_day_after_its_friday_release():
+    aligned = align_cot_to_daily(parse_cot_rows(ROWS), pd.bdate_range("2019-06-24", "2019-07-12"))
+    net = aligned["noncommercial_net"]
 
-        # Values should be forward-filled (no big gaps)
-        non_null = aligned["commercial_net"].dropna()
-        assert len(non_null) > 0
+    # The 25 June count is published on Friday 28 June.
+    assert net["2019-06-28"] == -24097
+    assert net["2019-07-01"] == -25033
+    # Independence Day moves the 2 July count's release to Monday 8 July.
+    assert net["2019-07-08"] == -25033
+    assert net["2019-07-09"] == -28391
 
-    def test_align_preserves_columns(self):
-        cot = _synthetic_cot("2020-01-01", "2020-06-01")
-        daily_idx = pd.date_range("2020-01-02", periods=100, freq="B")
-        aligned = align_cot_to_daily(cot, daily_idx)
-        assert set(aligned.columns) == set(cot.columns)
 
-    def test_synthetic_cot_dates(self):
-        """Synthetic COT should generate Friday-frequency data."""
-        cot = _synthetic_cot("2020-01-01", "2020-12-31")
-        # All dates should be Fridays (dayofweek == 4)
-        assert all(d.dayofweek == 4 for d in cot.index)
+def test_release_dates_are_fridays_or_the_monday_after_a_holiday_week():
+    released = release_dates(pd.DatetimeIndex(["2019-06-25", "2019-07-02"]))
+    assert list(released) == [pd.Timestamp("2019-06-28"), pd.Timestamp("2019-07-08")]
+
+
+def test_no_reports_means_no_columns():
+    assert parse_cot_rows([]).empty

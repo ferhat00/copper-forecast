@@ -225,3 +225,10 @@ config.yaml
 config.yaml
 config.yaml
 config.yaml
+
+# Key-free templates for the configs above
+!config_monthly.example.yaml
+!config_weekly.example.yaml
+
+# Recorded real observations the tests replay
+!tests/data/*.csv

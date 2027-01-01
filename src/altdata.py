@@ -9,7 +9,7 @@ data layer — so toggling a feature on never breaks an offline run.
 
 Sources (config_monthly.yaml flags in brackets):
   * LME cash-3M basis        [sources.lme_cash_3m_basis]  -> copper_basis_pct
-        reuses src.data_ingestion.fetch_lme_cash_3m (CSV -> real COMEX -> synthetic).
+        reuses src.data_ingestion.fetch_lme_cash_3m (CSV -> real COMEX -> nothing).
         The one credible *level* beater (Cortazar et al. 2024).
   * GPR + EPU                [features.add_gpr_epu]       -> gpr, epu
         geopolitical-risk (Caldara-Iacoviello) + economic-policy-uncertainty;

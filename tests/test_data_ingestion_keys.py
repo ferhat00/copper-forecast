@@ -80,4 +80,4 @@ def test_eia_not_found_log_masks_the_key_and_keeps_the_reason(monkeypatch, caplo
 
     assert EIA_KEY not in caplog.text
     assert "404 Client Error: Not Found" in caplog.text
-    assert "api_key=<redacted>&series_id=PET.WTTSTUS1.W" in caplog.text
+    assert "/v2/seriesid/PET.WTTSTUS1.W?api_key=<redacted>" in caplog.text

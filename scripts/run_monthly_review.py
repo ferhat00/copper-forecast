@@ -19,8 +19,8 @@ asymmetric), DMA — all interpretable, all subclassing ``BaseForecaster``.
 
 Notes
 -----
-* The LME cash-3M basis is SYNTHETIC unless ``lme_basis_csv`` is supplied, so the
-  Futures-Basis row here is illustrative plumbing, not a real carry signal.
+* Without ``lme_basis_csv`` there is no deep-history copper basis, so it is left
+  out and the Futures-Basis row forecasts like the random walk.
 * Alpha Vantage / EIA are off by default (AV free tier rate-limits at 25/day);
   flip the flags below to include them.
 
@@ -87,7 +87,7 @@ def main() -> None:
 
     print("Loading monthly data (yfinance + FRED"
           f"{' + AlphaVantage' if USE_ALPHA_VANTAGE else ''}"
-          f"{' + EIA' if USE_EIA else ''}; LME basis = synthetic) …")
+          f"{' + EIA' if USE_EIA else ''}; LME basis only from a real feed) …")
     src_cfg = cfg.get("sources", {}) or {}
     df_raw = load_data(
         start=START,
@@ -250,9 +250,9 @@ def main() -> None:
             except Exception as exc:
                 print(f"  {label:<14} unavailable: {exc}")
 
-    print("\nNote: the Futures-Basis row uses a SYNTHETIC basis (no real LME "
-          "cash-3M feed); set sources.lme_cash_3m_basis + supply a real cash/3M "
-          "feed for a genuine carry signal.")
+    if "copper_basis_pct" not in X.columns:
+        print("\nNote: no real LME cash-3M feed, so the Futures-Basis row forecasts "
+              "like the random walk; set sources.lme_basis_csv for a carry signal.")
 
 
 if __name__ == "__main__":

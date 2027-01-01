@@ -1,0 +1,43 @@
+# Settings for the weekly notebook: daily rows, forecasting one week ahead.
+# Copy to config_weekly.yaml (ignored by git) before adding keys, or leave the
+# keys empty and set FRED_API_KEY and the like in the environment.
+
+data:
+  start_date: "2015-01-01"
+  end_date: null            # null = today
+  freq: "B"
+
+features:
+  horizons: [5, 10, 22]     # trading days
+  primary_horizon: 5
+  lags: [1, 5, 22]
+  return_lags: [1, 5, 22]
+  vol_windows: [5, 22, 66]
+  ma_window: 200
+  annualisation_factor: 15.8745  # sqrt(252)
+  yoy_periods: 252
+  include_intraday: true
+  horizon_unit: "d"
+
+cv:
+  initial_train_size: 756
+  step_size: 5
+  rolling_window: null      # null = expanding
+  holdout_months: 252       # rows held out (trading days, despite the name)
+
+sources:
+  lme_inventory: false
+  shfe_inventory: false
+  chile_supply: false
+
+cot:
+  enabled: true             # CFTC positioning, no key needed
+
+fred:
+  api_key: null
+eia:
+  api_key: null
+alpha_vantage:
+  api_key: null
+bcch:
+  api_key: null

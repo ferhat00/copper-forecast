@@ -13,7 +13,7 @@ detection, and technical indicators.
 
 | Capability | Details |
 |---|---|
-| **Data ingestion** | yfinance + FRED API + CFTC COT (via Nasdaq Data Link) — 15+ years of daily data from 2010 |
+| **Data ingestion** | yfinance + FRED + CFTC COT (public API, no key) — daily or monthly rows from 2010 |
 | **Feature engineering** | 120+ features: price-derived, cross-asset, macro, calendar (quarter-end, US holidays, options expiry), COT positioning, cointegration ECTs, HMM regime dummies |
 | **Models** | Naive · Ridge · XGBoost · LightGBM · ARIMAX (notebooks) · Prophet · Residual boost (linear + LightGBM) · Weighted Ensemble · Stacking Ensemble (meta-learner) |
 | **Tuning** | Optuna walk-forward hyperparameter search |
@@ -47,27 +47,25 @@ The following are always required: `numpy`, `pandas`, `scipy`, `scikit-learn`, `
 | `lightgbm` | LGBMModel, Ensemble, QuantileForecaster, Hybrid residual model | `pip install lightgbm` |
 | `prophet` | ProphetModel (Bayesian structural time series) | `pip install prophet` |
 | `hmmlearn` | RegimeDetector (HMM market regime classification) | `pip install hmmlearn` |
-| `nasdaqdatalink` | COT positioning data from CFTC | `pip install nasdaqdatalink` |
 | `shap` | Feature importance & explainability | `pip install shap` |
 | `fredapi` | FRED macro data | `pip install fredapi` |
 
-All optional dependencies degrade gracefully — the pipeline runs with synthetic fallbacks or skips the component if a package is missing.
+`requirements.txt` pins the versions this code was checked with, on Python 3.11.
+A missing optional package skips its component.
 
 ### API keys (optional)
 
 ```bash
 # FRED macro data (free key from https://fred.stlouisfed.org/docs/api/fred/)
 export FRED_API_KEY="your_key_here"
-
-# Nasdaq Data Link for COT data (free key from https://data.nasdaq.com/)
-export NASDAQ_DATA_LINK_API_KEY="your_key_here"
 ```
 
 Keep these keys, and `EIA_API_KEY` and `ALPHA_VANTAGE_API_KEY` if you use those sources, in environment
 variables. The Kaggle notebooks read the FRED, EIA and Alpha Vantage keys from Kaggle Secrets under the same
 names. Never write a key in `config.yaml`: it is tracked in this public repository.
 
-If no keys are provided, synthetic placeholder series are used (safe for testing and development).
+A source with no key, or one that fails, is left out with a warning. Nothing is filled with
+made-up series. The CFTC positioning data needs no key.
 
 ---
 
@@ -81,7 +79,7 @@ jupyter notebook copper_forecast.ipynb
 
 Run all cells top-to-bottom. The notebook is self-contained and will:
 
-1. Download data from yfinance, FRED, and COT (2010-present)
+1. Download data from yfinance, FRED, and the CFTC (2010-present)
 2. Run cointegration tests and compute error-correction terms
 3. Detect market regimes with a 3-state HMM
 4. Engineer 120+ features (price, cross-asset, macro, calendar, COT, structural)
@@ -160,7 +158,11 @@ copper-forecast/
     ├── test_new_models.py         # Prophet and stacking tests
     ├── test_regime_cointegration.py  # Regime + cointegration tests
     ├── test_cot_data.py           # COT data tests
-    └── test_naive_gate.py         # Selection against naive and scaling
+    ├── test_naive_gate.py         # Selection against naive and scaling
+    ├── test_data_feed.py          # Data loading on recorded observations
+    ├── test_data_ingestion_keys.py  # API keys never reach the log
+    ├── test_kaggle_notebooks.py   # Kaggle notebooks read settings in place
+    └── data/                      # The recorded observations
 ```
 
 ---
@@ -179,9 +181,18 @@ Some tests skip if optional dependencies like xgboost, lightgbm, prophet, or hmm
 
 | Source | Series | Key |
 |---|---|---|
-| [yfinance](https://github.com/ranaroussi/yfinance) | HG=F (copper), DX-Y.NYB (DXY), GC=F (gold), ALI=F (aluminium), CL=F (oil), CNYUSD=X, ^GSPC (S&P 500) | Free |
-| [FRED](https://fred.stlouisfed.org/) | INDPRO, DFII10, T10YIE, MANEMP, M2SL | Free (API key) |
-| [CFTC COT](https://www.cftc.gov/MarketReports/CommitmentsofTraders/index.htm) | Commercial/non-commercial net positioning, open interest | Free (via Nasdaq Data Link API key) |
+| [yfinance](https://github.com/ranaroussi/yfinance) | HG=F (`copper_price`), GC=F (`gold`), ALI=F (`aluminium`), CL=F (`oil_wti`), DX-Y.NYB (`dxy`), USDCNY=X (`usd_cny`), ^GSPC (`sp500`), ^VIX (`vix`) | Free |
+| [FRED](https://fred.stlouisfed.org/) | INDPRO (`indpro`), DFII10 (`real_yield_10y`), T10YIE (`inflation_be_10y`) | Free (API key) |
+| [CFTC COT](https://publicreporting.cftc.gov/) | Copper (contract 085692) commercial and non-commercial net positioning, open interest, speculative ratio; daily rows only | Free (no key) |
+
+The other inputs (EIA, Alpha Vantage, inventories, Chile exports, futures basis) and the
+publication lag of each are listed at the top of `src/data_ingestion.py`.
+
+`load_data` logs each input's row count and last date. It leaves out, with a warning, an
+input that is empty, has ended or is too short, and stops if the copper price is stale or
+there are too few rows. Each row holds only values published by its date. FRED figures
+are today's revised values, placed at their usual release date, and delays such as a US
+government shutdown are not modelled.
 
 ---
 
@@ -190,7 +201,7 @@ Some tests skip if optional dependencies like xgboost, lightgbm, prophet, or hmm
 | Group | Features |
 |---|---|
 | **Price-derived** | Log returns (1/5/22d), realised vol (5/22/66d), z-score vs 200d MA, RSI-14, MACD, Bollinger width |
-| **Cross-asset** | Gold/Cu ratio, Oil/Cu ratio, Al-Cu spread %, DXY level & 22d return, CNY/USD, S&P 500 return |
+| **Cross-asset** | Gold/Cu ratio, Oil/Cu ratio, Al-Cu spread %, DXY level & 22d return, USD/CNY, S&P 500 return |
 | **Macro** | Industrial production YoY, real yield level & 22d change, inflation breakeven |
 | **Calendar** | Month sin/cos, Chinese New Year flag, quarter-end flag, US holiday flag, options expiry flag |
 | **COT positioning** | Commercial net, non-commercial (speculative) net, open interest, speculative ratio |
@@ -249,7 +260,15 @@ from 0 to 1 learned only from forecasts whose outcome was already known.
 
 ## Configuration
 
-All settings live in the `CFG` dictionary at the top of the notebook:
+The weekly and monthly notebooks read `config_weekly.yaml` and `config_monthly.yaml`.
+Copy the matching template and add your keys; git ignores both copies:
+
+```bash
+cp config_weekly.example.yaml config_weekly.yaml
+cp config_monthly.example.yaml config_monthly.yaml
+```
+
+The main notebook keeps its settings in the `CFG` dictionary at its top:
 
 ```python
 CFG = {
@@ -263,7 +282,6 @@ CFG = {
     'ci_alpha':           0.80,
     'optuna_trials':      50,             # 0 to skip tuning
     'fred_api_key':       None,           # or set FRED_API_KEY env var
-    'nasdaq_api_key':     None,           # or set NASDAQ_DATA_LINK_API_KEY env var
     'random_seed':        42,
     'output_dir':         './outputs',
 }
