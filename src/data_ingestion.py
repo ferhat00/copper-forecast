@@ -23,6 +23,7 @@ import logging
 import math
 from datetime import date, timedelta
 from typing import Optional
+from urllib.parse import quote_plus
 
 import pandas as pd
 import yfinance as yf
@@ -492,6 +493,19 @@ def fetch_yfinance(
     return prices
 
 
+def _mask_key(exc: Exception, key: str) -> str:
+    """Return the text of *exc* with every occurrence of *key* masked.
+
+    ``requests`` quotes the full URL, query string included, in its HTTP and
+    connection errors, and a notebook saved with its output publishes whatever
+    was logged.
+    """
+    text = str(exc)
+    for form in {key, quote_plus(key)}:
+        text = text.replace(form, "<redacted>")
+    return text
+
+
 def fetch_fred(
     series: Optional[dict[str, str]] = None,
     start: str = "2010-01-01",
@@ -541,7 +555,7 @@ def fetch_fred(
                     frames[col] = s
                     logger.info("FRED: fetched %s (%d obs)", sid, len(s))
                 except Exception as exc:
-                    logger.warning("FRED: could not fetch %s — %s", sid, exc)
+                    logger.warning("FRED: could not fetch %s — %s", sid, _mask_key(exc, key))
         except ImportError:
             logger.warning("fredapi not installed; FRED data will be synthetic")
             key = None
@@ -652,7 +666,7 @@ def fetch_alpha_vantage(
             time.sleep(12)
 
         except Exception as exc:
-            logger.warning("AV: could not fetch %s — %s", function, exc)
+            logger.warning("AV: could not fetch %s — %s", function, _mask_key(exc, key))
 
     if not frames:
         return pd.DataFrame()
@@ -753,7 +767,7 @@ def fetch_eia(
             logger.info("EIA: fetched %s (%d obs)", sid, len(s))
 
         except Exception as exc:
-            logger.warning("EIA: could not fetch %s — %s", sid, exc)
+            logger.warning("EIA: could not fetch %s — %s", sid, _mask_key(exc, key))
 
     if not frames:
         return pd.DataFrame()
@@ -1075,7 +1089,7 @@ def fetch_chile_copper_exports(
         resp.raise_for_status()
         payload = resp.json()
     except Exception as exc:
-        logger.warning("BCCh fetch failed: %s", exc)
+        logger.warning("BCCh fetch failed: %s", _mask_key(exc, key))
         return pd.DataFrame()
 
     obs = payload.get("Series", {}).get("Obs") or []

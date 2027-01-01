@@ -62,6 +62,10 @@ export FRED_API_KEY="your_key_here"
 export NASDAQ_DATA_LINK_API_KEY="your_key_here"
 ```
 
+Keep these keys, and `EIA_API_KEY` and `ALPHA_VANTAGE_API_KEY` if you use those sources, in environment
+variables. The Kaggle notebooks read the FRED, EIA and Alpha Vantage keys from Kaggle Secrets under the same
+names. Never write a key in `config.yaml`: it is tracked in this public repository.
+
 If no keys are provided, synthetic placeholder series are used (safe for testing and development).
 
 ---
