@@ -270,7 +270,8 @@ class TestWave0Wave1Integration:
         ]
         summary, cv_results = compare_models(
             models, X, y, initial_train_size=160, step_size=22, horizon=22)
-        assert len(summary) == len(models)
+        # Each model raw, and each non-naive one also scaled toward naive.
+        assert len(summary) == 2 * len(models) - 1
         for col in ["cw_pvalue_vs_naive", "pt_pvalue", "mcs_pvalue", "in_mcs", "rmse"]:
             assert col in summary.columns
         # Every model produced a complete out-of-sample path.

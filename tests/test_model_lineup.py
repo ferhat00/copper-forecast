@@ -132,7 +132,8 @@ class TestLineupIntegration:
         models = build_model_lineup(_cfg(SAFE + ["combo_equal"]), horizon=22)
         summary, cv_results = compare_models(
             models, X, y, initial_train_size=160, step_size=22, horizon=22)
-        assert len(summary) == len(models)
+        # Each model raw, and each non-naive one also scaled toward naive.
+        assert len(summary) == 2 * len(models) - 1
         for col in ["cw_pvalue_vs_naive", "pt_pvalue", "rmse"]:
             assert col in summary.columns
         for cv in cv_results.values():
@@ -146,6 +147,7 @@ class TestClarkWestGate:
         return pd.DataFrame(
             {
                 "deflated_sharpe": [0.10, 0.60],
+                "rmse_skill": [0.00, 0.03],
                 "cw_pvalue_vs_naive": [1.00, 0.01],
                 "dm_pvalue_vs_naive": [1.00, 0.50],
             },

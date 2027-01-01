@@ -200,6 +200,7 @@ class TestFactoryWiring:
             horizon=3)
         summary, cv = compare_models(models, X, y, initial_train_size=120,
                                      step_size=6, horizon=3, periods_per_year=12)
-        assert len(summary) == len(models)
+        # Each model raw, and each non-naive one also scaled toward naive.
+        assert len(summary) == 2 * len(models) - 1
         for c in cv.values():
             assert np.isfinite(c["y_pred"]).all()

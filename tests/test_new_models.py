@@ -69,7 +69,8 @@ class TestProphetModel:
         pytest.importorskip("prophet")
         from src.models_prophet import ProphetModel
 
-        X, y, _ = _make_xy(n=400)
+        # Feature warm-up and the target drop about 300 rows.
+        X, y, _ = _make_xy(n=600)
         m = ProphetModel()
         m.fit(X[:250], y[:250])
         preds = m.predict(X[250:270])
@@ -79,7 +80,8 @@ class TestProphetModel:
         pytest.importorskip("prophet")
         from src.models_prophet import ProphetModel
 
-        X, y, _ = _make_xy(n=400)
+        # Feature warm-up and the target drop about 300 rows.
+        X, y, _ = _make_xy(n=600)
         m = ProphetModel()
         m.fit(X[:250], y[:250])
         ci = m.predict_interval(X[250:270])
