@@ -674,7 +674,8 @@ def model_confidence_set(
         if iu[0].size:
             TR = float(np.max(np.abs(t_ij[iu])))
             TR_boot = np.max(np.abs(t_boot[:, iu[0], iu[1]]), axis=1)
-            p_val = float(np.mean(TR_boot > TR))
+            # >=, so identical losses (TR and every resample 0) are not told apart.
+            p_val = float(np.mean(TR_boot >= TR))
         else:
             p_val = 1.0
 
@@ -758,7 +759,7 @@ def white_reality_check(
     for b in range(n_boot):
         db = d[idx[b]].mean(axis=0) - dbar           # recentered under the null
         Vb[b] = np.sqrt(T) * db.max()
-    out.update(reality_check_stat=V, p_value=float(np.mean(Vb > V)),
+    out.update(reality_check_stat=V, p_value=float(np.mean(Vb >= V)),
                best_model=int(dbar.argmax()))
     return out
 
@@ -1428,10 +1429,8 @@ def select_best_model(
 ) -> dict:
     """Pick a model robustly from a :func:`compare_models` / OOS summary.
 
-    The notebooks currently do ``summary['signal_sharpe'].idxmax()`` on a single
-    short holdout — i.e. they select the *max of N noisy estimates*, which is an
-    upward-biased estimator and the single biggest source of optimism on the
-    weekly / monthly horizons.  This helper instead:
+    Taking the highest Sharpe on a short holdout selects the *max of N noisy
+    estimates*, which is upward-biased.  This helper instead:
 
     1. **Gates on beating naive** — when ``require_beats_naive``, a model is
        eligible only if its ``rmse_skill`` is above 0 *and* a one-sided test
@@ -1656,8 +1655,7 @@ def nested_cv_select(
         if chosen.startswith("Scaled("):
             model = ScaledForecaster(
                 name2factory[chosen.removeprefix("Scaled(").removesuffix(")")](),
-                horizon=horizon, oof_initial_size=init, oof_step=step,
-                rolling_window=inner_rolling_window)
+                horizon=horizon, oof_initial_size=init, oof_step=step)
         else:
             model = name2factory.get(chosen, NaiveModel)()
         model.fit(X_tr, y_tr)

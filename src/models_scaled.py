@@ -35,8 +35,6 @@ class ScaledForecaster(BaseForecaster):
     oof_initial_size, oof_step:
         Inner walk-forward geometry.  By default the first half of the training
         block is the initial window and the rest is covered in about 10 folds.
-    rolling_window:
-        Passed to :func:`src.evaluation.walk_forward_cv`.
     min_settled:
         Fewer inner forecasts than this gives a factor of 0.
     """
@@ -47,25 +45,24 @@ class ScaledForecaster(BaseForecaster):
         horizon: int = 1,
         oof_initial_size: Optional[int] = None,
         oof_step: Optional[int] = None,
-        rolling_window: Optional[int] = None,
         min_settled: int = 30,
     ) -> None:
         self.model = copy.deepcopy(model)
         self.horizon = horizon
         self.oof_initial_size = oof_initial_size
         self.oof_step = oof_step
-        self.rolling_window = rolling_window
         self.min_settled = min_settled
         self.factor_: Optional[float] = None
 
     def fit(self, X: pd.DataFrame, y: pd.Series) -> "ScaledForecaster":
+        # Expanding inner windows: ``model`` is fitted on the whole block, and the
+        # factor must be earned by that kind of fit.
         initial = self.oof_initial_size or max(len(X) // 2, 1)
         step = self.oof_step or max((len(X) - initial) // 10, 1)
         try:
             cv = walk_forward_cv(
                 copy.deepcopy(self.model), X, y, initial_train_size=initial,
-                step_size=step, rolling_window=self.rolling_window,
-                horizon=self.horizon)
+                step_size=step, horizon=self.horizon)
             self.factor_ = naive_scale(cv["y_true"], cv["y_pred"], self.min_settled)
         except Exception as exc:
             logger.warning("%s: no inner forecasts (%s) — using naive", self.name, exc)

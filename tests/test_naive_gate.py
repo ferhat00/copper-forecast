@@ -26,13 +26,15 @@ from src.evaluation import (  # noqa: E402
     compare_models,
     compute_metrics,
     diebold_mariano,
+    model_confidence_set,
     naive_scale,
     nested_cv_select,
     pesaran_timmermann,
     scale_toward_naive,
     select_best_model,
+    white_reality_check,
 )
-from src.models import BaseForecaster, NaiveModel  # noqa: E402
+from src.models import BaseForecaster, LinearModel, NaiveModel  # noqa: E402
 from src.models_scaled import ScaledForecaster, recentre_interval  # noqa: E402
 
 GATES = ["diebold_mariano", "clark_west"]
@@ -238,22 +240,62 @@ def test_compare_models_scores_raw_and_scaled_and_leads_with_skill():
 
 
 def test_scaled_forecaster_fits_the_row_compare_models_scored():
-    X, y = _copper(1)
-    train, test = slice(0, 240), slice(240, 243)
-    model = ScaledForecaster(Overdone(), oof_initial_size=60, oof_step=3)
+    X, y = _copper(3)
+    X, y = X.iloc[:243], y.iloc[:243]
+    _, cv = compare_models([Overdone()], X, y, initial_train_size=60, step_size=3,
+                           horizon=3, periods_per_year=12)
+    scored = cv["Scaled(Momentum x5)"]
+    last = scored[scored["fold"] == scored["fold"].max()]
+    # The block the last fold was fitted on: its 3-month labels end before it.
+    start = X.index.get_loc(last.index[0])
 
-    model.fit(X.iloc[train], y.iloc[train])
-    _, cv = compare_models([Overdone()], X.iloc[:243], y.iloc[:243],
-                           initial_train_size=240, step_size=3,
-                           horizon=1, periods_per_year=12)
+    model = ScaledForecaster(Overdone(), horizon=3, oof_initial_size=60, oof_step=3)
+    model.fit(X.iloc[:start - 2], y.iloc[:start - 2])
 
     assert model.name == "Scaled(Momentum x5)"
     assert 0 < model.factor_ < 1
-    np.testing.assert_allclose(model.predict(X.iloc[test]),
-                               model.factor_ * Overdone().predict(X.iloc[test]))
-    expected = naive_scale(y.iloc[60:240], Overdone().predict(X.iloc[60:240]))
-    assert model.factor_ == pytest.approx(expected)
-    assert len(cv["Scaled(Momentum x5)"]) == 3
+    np.testing.assert_allclose(model.predict(X.loc[last.index]), last["y_pred"])
+
+
+def test_factor_is_learned_from_fits_on_every_earlier_row():
+    """The factor must come from the same kind of fit as the forecast it scales."""
+    X, y = _copper(1)
+    first_rows = []
+
+    class Recording(LinearModel):
+        def fit(self, X, y):
+            first_rows.append(X.index[0])
+            return super().fit(X, y)
+
+    ScaledForecaster(Recording(), oof_initial_size=60, oof_step=12).fit(X, y)
+
+    assert len(first_rows) > 2
+    assert set(first_rows) == {X.index[0]}
+
+
+def test_identical_losses_stay_together_in_the_confidence_set():
+    """A factor of 0 makes a scaled row an exact copy of naive."""
+    X, y = _copper(1)
+    losses = pd.DataFrame({
+        "Naive (RW)": y ** 2,
+        "Scaled(Momentum x5)": y ** 2,
+        "Momentum x5": (y - Overdone().predict(X)) ** 2,
+    })
+
+    included = model_confidence_set(losses, n_boot=300)["included"]
+
+    assert "Naive (RW)" in included
+    assert "Scaled(Momentum x5)" in included
+    assert "Momentum x5" not in included
+
+
+def test_reality_check_finds_nothing_in_copies_of_the_benchmark():
+    _, y = _copper(1)
+    naive = (y ** 2).to_numpy()
+
+    result = white_reality_check(naive, np.column_stack([naive, naive]), n_boot=300)
+
+    assert result["p_value"] == 1.0
 
 
 def test_scaled_forecaster_too_short_to_learn_gives_naive():
