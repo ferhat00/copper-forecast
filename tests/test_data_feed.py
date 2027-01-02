@@ -89,11 +89,13 @@ def features(df, template):
     """The notebooks' chain, with the settings of one config template."""
     f = load_config(ROOT / template)["features"]
     df, _ = add_cointegration_features(df)
-    return build_features(
+    feats = build_features(
         df, lags=f["lags"], horizons=f["horizons"], return_lags=f["return_lags"],
         vol_windows=f["vol_windows"], ma_window=f["ma_window"],
         annualisation_factor=f["annualisation_factor"], yoy_periods=f["yoy_periods"],
         include_intraday=f["include_intraday"], horizon_unit=f["horizon_unit"])
+    # build_features keeps its own columns; the notebooks carry the terms over.
+    return feats.join(df[[c for c in df.columns if c.startswith("ect_")]])
 
 
 def known_only(row):
