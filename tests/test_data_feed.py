@@ -448,12 +448,14 @@ def model_names():
     """What the notebooks' split and forecast cells import."""
     from src.models import (EnsembleModel, LGBMModel, LinearModel, NaiveModel,
                             QuantileForecaster, XGBoostModel)
+    from src.models_scaled import recentre_interval
     from src.scenario_analysis import ScenarioEngine
     return dict(NaiveModel=NaiveModel, LinearModel=LinearModel, XGBoostModel=XGBoostModel,
                 LGBMModel=LGBMModel, EnsembleModel=EnsembleModel,
                 QuantileForecaster=QuantileForecaster, ScenarioEngine=ScenarioEngine,
                 HAS_PROPHET=False, comparison_rows=comparison_rows,
                 live_inputs=live_inputs, naive_forecast=naive_forecast,
+                recentre_interval=recentre_interval,
                 plot_forecast_with_ci=lambda *_: SimpleNamespace(
                     show=lambda: None, update_layout=lambda **_: None))
 
@@ -533,8 +535,12 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     assert space["X_hold"].index.equals(labelled.index[-settings["holdout_size"]:])
     assert space["X_hold"].index[0] > cutoff
 
-    space.update(X_dev_pruned=space["X_dev"], X_hold_pruned=space["X_hold"])
-    run_cells(notebook, space, "q_preds_ret = q_")
+    # The interval cells centre their band on the selected model's holdout
+    # forecast; naive's, a zero return, is the one the notebooks fall back to.
+    naive = {"y_pred": np.zeros(len(space["X_hold"]))}
+    space.update(X_dev_pruned=space["X_dev"], X_hold_pruned=space["X_hold"],
+                 oos_results={"Naive": naive}, best_oos="Naive", best_oos_name="Naive")
+    run_cells(notebook, space, "q_preds_ret = recentre_interval(")
     ranges = space["forecast_df" if freq == "B" else "ci_walk"]
     dated = df_raw["copper_price"].loc[space["X_hold"].index]
     np.testing.assert_allclose(
@@ -551,7 +557,7 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     assert covered != ((dated >= low) & (dated <= high)).mean()
     assert space["inside"] == pytest.approx(covered)
 
-    space.update(USE_PRUNED=False, kept_cols=None,
+    space.update(USE_PRUNED=False, kept_cols=None, oos_models={"Naive": space["NaiveModel"]()},
                  X_dev_pruned=space["X_dev"], X_pruned_full=space["X"])
     run_cells(notebook, space, LIVE)
 
