@@ -95,7 +95,9 @@ def main() -> None:
                       + max(cfg["features"]["horizons"])),
         include_lme_basis=src_cfg.get("lme_cash_3m_basis", False),
         lme_basis_csv=src_cfg.get("lme_basis_csv"),   # real cash/3M feed (D1) if provided
+        lme_basis_try_comex=src_cfg.get("lme_basis_try_comex", False),
     )
+    train_cutoff = df_raw.attrs["training_cutoff"]
 
     # Phase-4 alt-data: attach GPR/EPU, news sentiment, and a real LME basis when
     # the corresponding config flags are on (all off by default => no-op offline).
@@ -133,7 +135,7 @@ def main() -> None:
     # split_features_targets doesn't decimate the sample.
     X_all = feats[[c for c in feats.columns
                    if not c.startswith("target_") and c != "copper_price"]]
-    keep = [c for c in X_all.columns if X_all[c].notna().mean() >= 0.80]
+    keep = [c for c in X_all.columns if X_all[c].loc[:train_cutoff].notna().mean() >= 0.80]
     feats = feats[keep + [c for c in feats.columns
                           if c.startswith("target_") or c == "copper_price"]]
 

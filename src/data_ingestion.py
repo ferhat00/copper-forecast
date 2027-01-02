@@ -145,7 +145,7 @@ PUBLICATION_LAGS: dict[str, int] = {
 FRED_VINTAGE_SERIES: set[str] = {"INDPRO"}
 
 # Bumped when the loader's output changes, so notebook caches are rebuilt.
-LOADER_VERSION = "3"
+LOADER_VERSION = "4"
 
 _EXCHANGE_TZ = "America/New_York"
 # Time after the exchange's close for Yahoo to finish the day's bar.
@@ -157,8 +157,13 @@ _POSITIVE_COLUMNS = ("copper_price", "gold", "aluminium", "dxy", "usd_cny", "sp5
 
 
 def _session_closes(first: pd.Timestamp, last: pd.Timestamp) -> pd.Series:
-    """Closing time of each CME trade date in the range, indexed by date."""
-    return mcal.get_calendar("CME_TradeDate").schedule(first, last)["market_close"]
+    """Closing time of each copper (HG) trade date in the range, indexed by date."""
+    # The HG calendar also lists the shortened Globex days on US holidays.  They
+    # belong to the next trade date and have no daily bar, so keep trade dates
+    # only, at HG's own closing time (early closes included).
+    closes = mcal.get_calendar("HG").schedule(first, last)["market_close"]
+    trade_dates = mcal.get_calendar("CME_TradeDate").schedule(first, last).index
+    return closes[closes.index.isin(trade_dates)]
 
 
 def expected_session(end: Optional[str] = None, now: Optional[pd.Timestamp] = None) -> pd.Timestamp:
@@ -195,14 +200,22 @@ _MIN_OBSERVATIONS = 24
 _MIN_COVERAGE = 0.8
 _MIN_ROWS = {"B": 252, "M": 60}
 
+# How often each input reports; columns not listed are daily.  Declared, so that
+# later observations cannot re-date or expire earlier ones.
+_PERIODS: dict[str, str] = {
+    **dict.fromkeys(("eia_gas_storage", "eia_crude_stocks", "eia_crude_prod",
+                     "eia_refinery_util"), "weekly"),
+    **dict.fromkeys(("indpro_yoy", "chile_cu_exports", "eia_indl_elec_sales",
+                     "eia_comm_elec_sales", "eia_total_elec_sales",
+                     "eia_total_elec_gen"), "monthly"),
+    **{f"av_{name}": "monthly" for name in (
+        "copper", "aluminum", "zinc", "nickel", "lead", "tin",
+        "iron_ore", "coal", "wti", "brent", "natural_gas")},
+}
 
-def _cadence(index: pd.DatetimeIndex) -> str:
-    if len(index) < 2:
-        return "daily"
-    spacing = index.to_series().diff().median().days
-    if spacing <= 4:
-        return "daily"
-    return "weekly" if spacing <= 10 else "monthly"
+
+def _max_age(column: str) -> int:
+    return _MAX_AGE_DAYS[_PERIODS.get(column, "daily")]
 
 
 def _as_released(observations: pd.Series, lag_bd: int) -> pd.Series:
@@ -211,7 +224,7 @@ def _as_released(observations: pd.Series, lag_bd: int) -> pd.Series:
     if lag_bd == 0 or obs.empty:
         return obs
     period_end = obs.index
-    if _cadence(obs.index) == "monthly":
+    if _PERIODS.get(obs.name) == "monthly":
         period_end = period_end + pd.offsets.MonthEnd(0)
     obs.index = period_end + pd.offsets.BDay(lag_bd)
     return obs[~obs.index.duplicated(keep="last")]
@@ -224,7 +237,7 @@ def _on_rows(released: pd.Series, calendar: pd.DatetimeIndex) -> pd.Series:
     values = released.reindex(calendar, method="ffill")
     published = released.index.to_series().reindex(calendar, method="ffill")
     age = (calendar.to_series() - published).dt.days
-    return values.where(age <= _MAX_AGE_DAYS[_cadence(released.index)])
+    return values.where(age <= _max_age(released.name))
 
 
 def _input_problem(released: pd.Series, values: pd.Series) -> Optional[str]:
@@ -232,7 +245,7 @@ def _input_problem(released: pd.Series, values: pd.Series) -> Optional[str]:
     if released.empty:
         return "no observations"
     last_row = values.index[-1]
-    if (last_row - released.index[-1]).days > _MAX_AGE_DAYS[_cadence(released.index)]:
+    if (last_row - released.index[-1]).days > _max_age(released.name):
         return f"ended: last release {released.index[-1]:%Y-%m-%d}"
     if len(released) < _MIN_OBSERVATIONS:
         return f"too short: {len(released)} observations"
@@ -977,6 +990,8 @@ def load_data(
     monthly_agg_overrides: Optional[dict[str, str]] = None,
     min_rows: Optional[int] = None,
     holdout_rows: int = 0,
+    return_live: bool = False,
+    lme_basis_try_comex: bool = False,
 ) -> pd.DataFrame:
     """Fetch the inputs and place each on the rows where it is taken to be known.
 
@@ -1006,7 +1021,13 @@ def load_data(
     holdout_rows:
         Final rows with no say in which inputs are kept.  A comparison passes
         its holdout plus the longest horizon, which fixes the columns at the
-        training cutoff.  Zero chooses the inputs for the latest row.
+        training cutoff.  Zero chooses the inputs for the latest row.  The
+        cutoff row's date is ``df.attrs["training_cutoff"]``.
+    return_live:
+        Also return a second frame from the same download whose inputs are
+        chosen at the latest row, for forecasting from that date.
+    lme_basis_try_comex:
+        Without a usable basis CSV, build the basis from the COMEX curve.
 
     Raises
     ------
@@ -1041,7 +1062,8 @@ def load_data(
     if eia_api_key:
         sources.append(fetch_eia(start=warmup, end=end, api_key=eia_api_key))
     if include_lme_basis:
-        sources.append(fetch_lme_cash_3m(start=start, end=price_end, csv_path=lme_basis_csv))
+        sources.append(fetch_lme_cash_3m(start=start, end=price_end, csv_path=lme_basis_csv,
+                                         try_comex=lme_basis_try_comex))
     if freq == "M":
         for wanted, exchange in ((include_lme_inventory, "lme"), (include_shfe_inventory, "shfe")):
             if wanted:
@@ -1069,10 +1091,11 @@ def load_data(
     if not 0 <= holdout_rows < len(rows):
         raise ValueError(f"load_data: holdout_rows must be below the {len(rows)} rows")
     cutoff = rows[-1 - holdout_rows]
+    live = dict(columns)
 
     for col, raw, on_market_days in inputs:
         observations = raw.replace([float("inf"), float("-inf")], float("nan")).dropna().sort_index()
-        released = _as_released(observations, PUBLICATION_LAGS.get(col, 0))
+        released = _as_released(observations.rename(col), PUBLICATION_LAGS.get(col, 0))
         released = released.loc[:calendar[-1]]
         _log_series(col, observations)
         if on_market_days is not None:
@@ -1084,6 +1107,12 @@ def load_data(
             logger.warning("load_data: leaving out %s (%s)", col, problem)
         else:
             columns[col] = values
+            if pd.isna(values.iloc[-1]):
+                logger.warning(
+                    "load_data: %s: kept at the training cutoff but blank on the latest row "
+                    "(last observation %s)", col, f"{observations.index[-1]:%Y-%m-%d}")
+        if return_live and not _input_problem(released, values):
+            live[col] = values
 
     if include_cot and freq == "B":
         from src.cot_data import align_cot_to_daily, fetch_cot_data
@@ -1103,14 +1132,21 @@ def load_data(
                                f"{public.max():%Y-%m-%d}")
             else:
                 for col in aligned.columns:
-                    columns[col] = aligned[col]
+                    columns[col] = live[col] = aligned[col]
 
-    df = pd.DataFrame(columns, index=calendar)
-    if freq == "M":
-        df = _resample_to_month_end(df, overrides=monthly_agg_overrides)
-        df = df.loc[df.index < following].dropna(subset=["copper_price"])
-        # Bridge an isolated empty month, never a longer gap.
-        df = df.ffill(limit=2)
+    def assemble(chosen: dict[str, pd.Series]) -> pd.DataFrame:
+        frame = pd.DataFrame(chosen, index=calendar)
+        if freq != "M":
+            return frame
+        monthly = _resample_to_month_end(frame, overrides=monthly_agg_overrides)
+        # The aggregation skips blanks, which would bring back an input that
+        # was already out of date on the month's last row.
+        closing = frame.groupby(frame.index.to_period("M")).tail(1)
+        closing.index = closing.index + pd.offsets.MonthEnd(0)
+        monthly = monthly.where(closing.reindex(monthly.index).notna())
+        return monthly.loc[monthly.index < following].dropna(subset=["copper_price"])
+
+    df = assemble(columns)
 
     minimum = _MIN_ROWS[freq] if min_rows is None else min_rows
     if len(df) < minimum:
@@ -1118,7 +1154,8 @@ def load_data(
 
     logger.info("Combined dataset (%s): %d rows × %d columns, %s to %s",
                 freq, *df.shape, df.index[0].date(), df.index[-1].date())
-    return df
+    df.attrs["training_cutoff"] = cutoff + pd.offsets.MonthEnd(0) if freq == "M" else cutoff
+    return (df, assemble(live)) if return_live else df
 
 
 def _log_series(name: str, observations: pd.Series) -> None:

@@ -47,6 +47,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .cointegration import add_cointegration_features
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -525,7 +527,7 @@ def split_features_targets(
     horizon_unit: str = "d",
     target_kind: str = "ret",
     min_col_coverage: float = 0.0,
-    coverage_holdout: int = 0,
+    coverage_until: Optional[pd.Timestamp] = None,
 ) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
     """Separate features, target return series, and target price series.
 
@@ -554,9 +556,9 @@ def split_features_targets(
         rows but fewer columns; a lower value keeps more columns but truncates
         to the shortest survivor.
 
-    coverage_holdout:
-        Final rows left out of that measure, so a holdout does not choose the
-        columns.
+    coverage_until:
+        Last date counted by that measure (the training cutoff), so later rows
+        do not choose the columns.
 
     Returns
     -------
@@ -598,7 +600,7 @@ def split_features_targets(
         # so one late-starting series can't collapse the long-history core.
         if min_col_coverage > 0.0 and target_ok.any():
             seen = X.loc[target_ok]
-            coverage = seen.iloc[:len(seen) - coverage_holdout].notna().mean()
+            coverage = seen.loc[:coverage_until].notna().mean()
             keep = coverage[coverage >= min_col_coverage].index
             dropped = [c for c in X.columns if c not in keep]
             if dropped:
@@ -616,3 +618,34 @@ def split_features_targets(
         y_price = y_price[mask]
 
     return X, y_ret, y_price
+
+
+def live_inputs(
+    df_live: pd.DataFrame,
+    columns,
+    regime_detector=None,
+    **build_kwargs,
+) -> pd.DataFrame:
+    """Feature rows for a forecast from the latest date.
+
+    ``df_live`` is ``load_data``'s latest-date frame.  The result carries those
+    of ``columns`` that it can still supply, the targets and ``copper_price``, so
+    a forecast's features and price come from one row.  Raises when the last row
+    lacks one of them.
+    """
+    df_aug, _ = add_cointegration_features(df_live)
+    feats = build_features(df_aug, **build_kwargs)
+    carry = [c for c in df_aug.columns
+             if (c.startswith("ect_") or c == "copper_basis_pct") and c not in feats.columns]
+    feats = feats.join(df_aug[carry])
+    if regime_detector is not None:
+        feats["regime"] = regime_detector.predict(feats)
+        for i in range(regime_detector.n_regimes):
+            feats[f"regime_{i}"] = (feats["regime"] == i).astype(float)
+    use = [c for c in columns if c in feats.columns]
+    blank = [c for c in use if pd.isna(feats[c].iloc[-1])]
+    if blank:
+        raise ValueError(
+            f"live forecast: {feats.index[-1]:%Y-%m-%d} has no value for {', '.join(blank)}")
+    keep = use + [c for c in feats.columns if c.startswith("target_") or c == "copper_price"]
+    return feats[list(dict.fromkeys(keep))]

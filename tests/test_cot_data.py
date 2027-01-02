@@ -7,7 +7,7 @@ Intent (the repair task): read contract 085692, not gold's 088691, use each
 Tuesday count only once it was public, and never replace a failed source with
 made-up series.  The rows in tests/data are the CFTC's own reports for 085692,
 2015-09 to 2020-12, with the ``:created_at`` its API gives them: it loaded this
-history in bulk on 13 September 2022.  The 2023 file (January to mid April)
+history in bulk on 13 September 2022, so that time is not a release date.  The 2023 file (January to mid April)
 holds reports stamped as each was published, including those delayed that
 February and March.
 """
@@ -27,24 +27,21 @@ ROWS_2023 = json.loads((DATA / "cftc_085692_2023.json").read_text())
 
 
 def test_net_positions_from_the_reports():
-    cot = parse_cot_rows(ROWS)
-    row = next(r for r in ROWS if r["report_date_as_yyyy_mm_dd"].startswith("2019-06-18"))
+    cot = parse_cot_rows(ROWS_2023)
+    row = next(r for r in ROWS_2023 if r["report_date_as_yyyy_mm_dd"].startswith("2023-01-03"))
     net = int(row["noncomm_positions_long_all"]) - int(row["noncomm_positions_short_all"])
 
-    assert net == -24097
-    assert cot.loc["2019-06-18", "noncommercial_net"] == net
-    assert cot.loc["2019-06-18", "spec_ratio"] == net / int(row["open_interest_all"])
+    assert net == -4566
+    assert cot.loc["2023-01-03", "noncommercial_net"] == net
+    assert cot.loc["2023-01-03", "spec_ratio"] == net / int(row["open_interest_all"])
 
 
-def test_a_report_is_used_only_after_its_recorded_publication():
-    aligned = align_cot_to_daily(parse_cot_rows(ROWS), pd.bdate_range("2022-09-12", "2022-09-16"))
-    net = aligned["noncommercial_net"]
-    latest = int(ROWS[-1]["noncomm_positions_long_all"]) - int(ROWS[-1]["noncomm_positions_short_all"])
+def test_a_report_with_no_release_time_is_left_out_alone():
+    untimed = {k: v for k, v in ROWS_2023[1].items() if k != ":created_at"}
+    # ROWS[-1] carries the bulk load's time.
+    cot = parse_cot_rows([ROWS[-1], ROWS_2023[0], untimed, ROWS_2023[2]])
 
-    # Nothing was published by Tuesday the 13th's settlement, whatever the
-    # reports' own dates say.
-    assert net[:"2022-09-13"].isna().all()
-    assert list(net["2022-09-14":]) == [latest] * 3
+    assert list(cot.index) == [pd.Timestamp("2023-01-03"), pd.Timestamp("2023-01-17")]
 
 
 def test_a_delayed_report_waits_for_its_publication():
@@ -58,9 +55,8 @@ def test_a_delayed_report_waits_for_its_publication():
 
 
 def test_a_report_with_no_open_interest_is_rejected():
-    broken = {**ROWS[0], "open_interest_all": "0"}
-    assert list(parse_cot_rows([broken, ROWS[1]]).index) == [
-        pd.Timestamp(ROWS[1]["report_date_as_yyyy_mm_dd"][:10])]
+    broken = {**ROWS_2023[0], "open_interest_all": "0"}
+    assert list(parse_cot_rows([broken, ROWS_2023[1]]).index) == [pd.Timestamp("2023-01-10")]
 
 
 def test_no_reports_means_no_columns():

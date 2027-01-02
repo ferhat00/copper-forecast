@@ -190,13 +190,18 @@ publication lag of each are listed at the top of `src/data_ingestion.py`.
 
 `load_data` logs each input's row count and last date. It leaves out, with a warning, an
 input that is empty, has ended or is too short, and stops if the copper price lacks the
-last completed session or there are too few rows. Sessions come from the CME calendar in
-`pandas_market_calendars`.
+last completed session or there are too few rows. Sessions are CME trade dates, closing at the copper (HG)
+contract's time, from `pandas_market_calendars`.
 
 `load_data` judges which inputs to keep at its last row. To fit and compare models, pass
 `holdout_rows` (the holdout plus the longest horizon, as the notebooks do): the choice is
 then made at the last training row, so later data cannot add or drop a column. An input
-that stops after that cutoff leaves blanks on later rows.
+that stops after that cutoff leaves blanks on later rows, with a warning. The frame records
+the cutoff as `df.attrs["training_cutoff"]`. For a forecast from the latest date, also pass
+`return_live=True` and build the second frame's rows with `live_inputs`.
+
+The futures basis comes from `lme_basis_csv`. Without a usable file it is left out unless
+`lme_basis_try_comex` asks for the COMEX curve.
 
 What "known on the row's date" covers, and where it does not:
 
@@ -206,7 +211,7 @@ What "known on the row's date" covers, and where it does not:
   the provider's current values, placed an assumed number of business days later.
 - A CFTC report is used from the business day after the publication time the CFTC's API
   records for it. The API loaded its older reports in bulk on 13 September 2022, so rows
-  before then carry no positioning.
+  before then carry no positioning. A report with no recorded time is left out.
 
 ---
 

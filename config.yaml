@@ -48,7 +48,7 @@ alpha_vantage:
     av_coal:          "COAL"            # Australian thermal coal $/mt — smelter energy cost
 
 cot:
-  enabled: true  # CFTC Commitments of Traders — WTI speculative positioning (no API key)
+  enabled: true  # CFTC Commitments of Traders — copper positioning (no API key)
 
 market_tickers:
   # ── Currencies (USD vs commodity-relevant economies) ────────────────────────

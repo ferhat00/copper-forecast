@@ -7,7 +7,8 @@ The report counts positions as of a date before its publication.  A report is
 used from the business day after the publication time the CFTC's public
 reporting API records for it (legacy report, futures and options combined; no
 key is needed).  Reports loaded into that platform in bulk carry the load time,
-so history from before September 2022 has no usable positioning.
+not their release, so they are left out, as is any report with no time.  History
+therefore starts in September 2022.
 """
 
 from __future__ import annotations
@@ -69,12 +70,16 @@ def fetch_cot_data(start: str = "2010-01-01", end: Optional[str] = None) -> pd.D
     return df
 
 
+# The day the CFTC loaded its earlier reports into the API, all at once.
+_BULK_LOAD = pd.Timestamp("2022-09-13")
+
+
 def parse_cot_rows(rows: list[dict]) -> pd.DataFrame:
     """Turn the API's report rows into net positions."""
     if not rows:
         return pd.DataFrame()
     index = pd.DatetimeIndex([row["report_date_as_yyyy_mm_dd"][:10] for row in rows])
-    published = pd.to_datetime([row[":created_at"] for row in rows], utc=True)
+    published = pd.to_datetime([row.get(":created_at") for row in rows], utc=True)
     raw = pd.DataFrame(
         {name: [float(row[field]) for row in rows] for name, field in _FIELDS.items()},
         index=index,
@@ -90,6 +95,7 @@ def parse_cot_rows(rows: list[dict]) -> pd.DataFrame:
               & raw.abs().lt(float("inf")).all(axis=1))
     if not usable.all():
         logger.warning("COT: rejected %d reports with invalid figures", int((~usable).sum()))
+    usable &= out["published"].notna() & (out["published"] != _BULK_LOAD)
     return out[usable].sort_index()
 
 

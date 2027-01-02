@@ -7,27 +7,33 @@ source, and monthly rows reach the latest full month".
 
 tests/data holds recorded observations: Yahoo prices (2015-09 to 2020-12,
 copper already in $/t), FRED series including the China manufacturing index that
-ended in December 2018, INDPRO's ALFRED vintages (observations from 2014), CFTC reports for contract
+ended in December 2018, INDPRO's ALFRED vintages (observations from 2014;
+replayed through fredapi, which is not proof of the keyed API), CFTC reports for contract
 085692 with their ``:created_at``, and EIA API v2 rows.
 ``lumber`` is Yahoo's LBS=F, which returns nothing.
 """
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import logging
+import os
 import re
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from src import cot_data, data_ingestion
+from src.altdata import attach_altdata_features
 from src.cointegration import add_cointegration_features
 from src.config import load_config
-from src.feature_engineering import build_features, split_features_targets
+from src.feature_engineering import build_features, live_inputs, split_features_targets
 from src.regime_detection import RegimeDetector
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,11 +75,17 @@ def sources(monkeypatch):
         return _Reply([r for r in COT_ROWS
                        if first <= r["report_date_as_yyyy_mm_dd"][:10] <= last])
 
-    def alfred(self, series_id, realtime_start=None, realtime_end=None):
-        assert series_id == "INDPRO"
-        return VINTAGES[VINTAGES.realtime_start <= realtime_end].copy()
+    def alfred(url):
+        """The recorded releases in the XML ALFRED answers with, for fredapi to parse."""
+        query = parse_qs(urlsplit(url).query)
+        assert query["series_id"] == ["INDPRO"]
+        known = VINTAGES[VINTAGES.realtime_start <= query["realtime_end"][0]]
+        return io.BytesIO(("<observations>" + "".join(
+            f'<observation realtime_start="{r.realtime_start:%Y-%m-%d}" '
+            f'date="{r.date:%Y-%m-%d}" value="{r.value}"/>'
+            for r in known.itertuples()) + "</observations>").encode())
 
-    monkeypatch.setattr(fredapi.Fred, "get_series_all_releases", alfred)
+    monkeypatch.setattr(fredapi.fred, "urlopen", alfred)
     monkeypatch.setattr(data_ingestion, "fetch_yfinance", yahoo)
     monkeypatch.setattr(data_ingestion, "FRED_SERIES", FRED_IDS)
     monkeypatch.setattr(fredapi.Fred, "get_series", fred)
@@ -234,6 +246,10 @@ def test_a_missing_final_session_stops_the_load(sources):
     ("2026-12-31 19:00", "2026-12-31"),
     ("2027-01-01 19:00", "2026-12-31"),  # New Year's Day
     ("2027-01-03 12:00", "2026-12-31"),  # Sunday
+    # Copper closed at 12:45 Chicago time the day after Thanksgiving.
+    ("2020-11-27 15:00", "2020-11-27"),
+    # Globex trades briefly on Thanksgiving, which is not a trade date.
+    ("2026-11-26 19:00", "2026-11-25"),
 ])
 def test_the_session_expected_as_of_now(now, session):
     at = pd.Timestamp(now, tz="America/New_York")
@@ -332,9 +348,14 @@ def test_a_notebook_ignores_an_old_cache_and_follows_the_basis_switch(
                include_shfe_inventory=False, include_chile_supply=False,
                fred_api_key=None, eia_api_key=None, alpha_vantage_api_key=None,
                bcch_api_key=None)
+    def two_frames():
+        frozen = YAHOO.tail(3).copy()
+        frozen.attrs["training_cutoff"] = frozen.index[0]
+        return frozen, YAHOO.tail(2)
+
     asked = []
     space = {"CFG": cfg, "YCFG": load_config(ROOT / MONTHLY), "os": os, "OUT": tmp_path.as_posix(),
-             "load_data": lambda **kwargs: asked.append(kwargs) or YAHOO.tail(3)}
+             "load_data": lambda **kwargs: asked.append(kwargs) or two_frames()}
 
     # The key an earlier loader used for these settings.
     inputs = next(code.split("_cache_inputs = ")[1].split("\n)\n")[0] + "\n)" for _ in [0])
@@ -351,12 +372,13 @@ def test_a_notebook_ignores_an_old_cache_and_follows_the_basis_switch(
     # A cache the current loader wrote is reused until the loader changes.
     exec(code, space)
     assert len(asked) == 1
+    assert space["TRAIN_CUTOFF"] == YAHOO.index[-3] and len(space["df_live"]) == 2
     monkeypatch.setattr(data_ingestion, "LOADER_VERSION", "the next one")
     exec(code, space)
     assert len(asked) == 2
 
 
-def test_the_monthly_review_fixes_its_inputs_at_the_training_cutoff(monkeypatch):
+def test_the_monthly_review_fixes_its_inputs_at_the_training_cutoff(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location(
         "monthly_review", ROOT / "scripts" / "run_monthly_review.py")
     review = importlib.util.module_from_spec(spec)
@@ -368,7 +390,8 @@ def test_the_monthly_review_fixes_its_inputs_at_the_training_cutoff(monkeypatch)
         raise StopIteration
 
     monkeypatch.setattr(review, "load_data", stop_at_the_load)
-    monkeypatch.setattr(review, "_load_cfg", lambda: load_config(ROOT / MONTHLY))
+    shutil.copy(ROOT / MONTHLY, tmp_path / "config_monthly.yaml")
+    monkeypatch.setattr(review, "REPO", str(tmp_path))
 
     with pytest.raises(StopIteration):
         review.main()
@@ -386,9 +409,9 @@ def test_a_daily_yield_is_known_the_next_day(sources):
 def test_rows_older_than_the_cftcs_publication_carry_no_positioning(sources, caplog):
     df = load("B")
 
-    # The CFTC published these 2015-2020 reports on 13 September 2022.
+    # These 2015-2020 reports carry only the time the CFTC bulk-loaded them.
     assert "noncommercial_net" not in df
-    assert "leaving out positioning (none published by the last row)" in caplog.text
+    assert "leaving out positioning (no observations)" in caplog.text
 
 
 def notebook_inputs(notebook, df_raw, settings):
@@ -399,6 +422,7 @@ def notebook_inputs(notebook, df_raw, settings):
               "regime_detector = RegimeDetector(", "feats = build_features(",
               "X, y_ret, y_price = split_features_targets(")
     space = {"CFG": settings, "df_raw": df_raw, "np": np, "pd": pd,
+             "TRAIN_CUTOFF": df_raw.attrs["training_cutoff"],
              "add_cointegration_features": add_cointegration_features,
              "build_features": build_features, "RegimeDetector": RegimeDetector,
              "split_features_targets": split_features_targets,
@@ -418,12 +442,14 @@ def settings_of(notebook):
     return dict(f, holdout_size=4, primary_horizon=3)
 
 
-@pytest.mark.parametrize("notebook, freq, cut, holdout_rows", [
-    ("copper_forecast.ipynb", "B", "2019-07-01", 126),
-    ("copper_forecast_monthly.ipynb", "M", "2020-07-01", 16),
+@pytest.mark.parametrize("notebook, freq, cut, holdout_rows, cutoff, last", [
+    # The 127th trading day from the end of June 2019; 22 sessions lack a target.
+    ("copper_forecast.ipynb", "B", "2019-07-01", 126, "2018-12-27", "2019-05-29"),
+    # Four months before June 2020, which leaves the regime fit its 40 months.
+    ("copper_forecast_monthly.ipynb", "M", "2020-07-01", 4, "2020-02-29", "2020-03-31"),
 ])
 def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
-        sources, notebook, freq, cut, holdout_rows):
+        sources, notebook, freq, cut, holdout_rows, cutoff, last):
     pytest.importorskip("hmmlearn")
     served = data_ingestion.fetch_yfinance
 
@@ -438,27 +464,101 @@ def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
     # The same training cutoff, seen from a later run.
     later = len(load(freq).loc[cut:])
     full = load(freq, holdout_rows=holdout_rows + later)
+    assert early.attrs["training_cutoff"] == pd.Timestamp(cutoff)
+    assert full.attrs["training_cutoff"] == pd.Timestamp(cutoff)
 
     row = notebook_inputs(notebook, early, settings).iloc[-1]
+    assert row.name == pd.Timestamp(last)
     assert row["regime"] >= 0
-    assert "ect_aluminium" in early.columns or "aluminium" in early.columns
     # Whole rows: a column only one run has is a difference too.
     pd.testing.assert_series_equal(
         row.sort_index(), notebook_inputs(notebook, full, settings).loc[row.name].sort_index())
 
 
-def test_the_latest_row_is_given_only_inputs_that_still_arrive(sources, caplog):
+def aluminium_stops(sources, after):
     served = data_ingestion.fetch_yfinance
 
-    def aluminium_stops(**kwargs):
+    def stopped(**kwargs):
         frame = served(**kwargs)
-        frame.loc["2020-08-01":, "aluminium"] = np.nan
+        frame.loc[after:, "aluminium"] = np.nan
         return frame
 
-    sources.setattr(data_ingestion, "fetch_yfinance", aluminium_stops)
+    sources.setattr(data_ingestion, "fetch_yfinance", stopped)
+
+
+def test_a_forecast_takes_its_features_and_price_from_the_latest_date(sources, caplog):
+    aluminium_stops(sources, "2020-08-01")
+    frozen, live = load("B", holdout_rows=126, return_live=True)
+    assert "aluminium" in frozen and "aluminium" not in live
+    assert "aluminium: kept at the training cutoff but blank on the latest row" in caplog.text
+
+    rows = live_inputs(live, ["alu_copper_spread_pct", "dxy_level"], lags=[1], horizons=[22])
+
+    assert rows.index[-1] == pd.Timestamp("2020-12-31")
+    assert "alu_copper_spread_pct" not in rows and "dxy_level" in rows
+    assert rows["copper_price"].iloc[-1] == YAHOO.loc["2020-12-31", "copper_price"]
+    with pytest.raises(ValueError, match="2020-12-31 has no value for dxy_level"):
+        live_inputs(live.assign(dxy=live["dxy"].where(live.index < "2020-12-31")),
+                    ["dxy_level"], lags=[1], horizons=[22])
+
+
+def test_an_expired_input_stays_blank_in_monthly_rows(sources):
+    aluminium_stops(sources, "2020-06-06")
+
+    aluminium = load("M", holdout_rows=12)["aluminium"]
+
+    assert aluminium.notna()["2020-05-31"]
+    # Bridged for a week after 5 June, then out of date on each month's last row.
+    assert aluminium["2020-06-30":].isna().all()
+
+
+def test_a_daily_series_is_not_carried_as_monthly_when_it_thins_out(sources):
+    import fredapi
+    served = fredapi.Fred.get_series
+
+    def thinning(self, series_id, **kwargs):
+        series = served(self, series_id, **kwargs)
+        if series_id == "DFII10":
+            # Every observation before October 2015, then the first of each month.
+            series = pd.concat([series[:"2015-09-30"],
+                                series["2015-10-01":].groupby(pd.Grouper(freq="MS")).head(1)])
+        return series
+
+    sources.setattr(fredapi.Fred, "get_series", thinning)
+
+    assert "real_yield_10y" not in load("B")
+
+
+def test_the_copper_curve_is_downloaded_only_when_asked(sources):
+    asked = []
+    sources.setattr(data_ingestion, "fetch_comex_copper_basis",
+                    lambda *args, **kwargs: asked.append(args) or pd.DataFrame())
+
+    load("B", include_lme_basis=True)
+    assert not asked
+    load("B", include_lme_basis=True, lme_basis_try_comex=True)
+    assert len(asked) == 1
+
+
+def test_the_latest_row_is_given_only_inputs_that_still_arrive(sources):
+    aluminium_stops(sources, "2020-08-01")
 
     assert "aluminium" not in load("B")
     assert "aluminium" in load("B", holdout_rows=126)
+
+
+def test_a_basis_the_loader_rejected_stays_out(sources, tmp_path):
+    # Five quotes: far short of the share of rows an input needs.
+    (tmp_path / "basis.csv").write_text(
+        "date,cash,three_month\n" + "".join(
+            f"{day:%Y-%m-%d},{price:.4f},{price * 1.002:.4f}\n"
+            for day, price in YAHOO["copper_price"].tail(5).items()), encoding="utf-8")
+    settings = {"sources": {"lme_cash_3m_basis": True,
+                            "lme_basis_csv": str(tmp_path / "basis.csv")}}
+    df = load("M", include_lme_basis=True, lme_basis_csv=str(tmp_path / "basis.csv"))
+    assert "copper_basis_pct" not in df
+
+    assert "copper_basis_pct" not in attach_altdata_features(df, settings, start="2015-09-01")
 
 
 def test_a_holdout_does_not_choose_the_columns():
@@ -470,7 +570,7 @@ def test_a_holdout_does_not_choose_the_columns():
     frame["target_price_1d"] = frame["copper_price"].shift(-1)
 
     X, _, _ = split_features_targets(
-        frame, horizon=1, min_col_coverage=0.2, coverage_holdout=150)
+        frame, horizon=1, min_col_coverage=0.2, coverage_until=frame.index[-151])
 
     assert list(X.columns) == ["gold"]
 
@@ -525,13 +625,23 @@ def test_eia_v2_rows_are_read_for_petroleum_and_electricity(monkeypatch):
     (MONTHLY, "copper_forecast_kaggle_monthly.ipynb"),
     (WEEKLY, "copper_forecast_kaggle_weekly.ipynb"),
 ])
-def test_a_config_template_has_what_its_notebook_reads_and_no_key(template, notebook):
+def test_a_config_template_has_what_its_notebook_reads_and_no_key(
+        template, notebook, tmp_path, monkeypatch):
+    for name in ("FRED_API_KEY", "EIA_API_KEY", "ALPHA_VANTAGE_API_KEY", "BCCH_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
     cells = json.loads((ROOT / notebook).read_text(encoding="utf-8"))["cells"]
-    code = "".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
-    required = set(re.findall(r"YCFG\['(\w+)'\]\['(\w+)'\]", code))
-    config = load_config(ROOT / template)
+    cell = next("".join(c["source"]) for c in cells
+                if c["cell_type"] == "code" and "\nCFG = {" in "".join(c["source"]))
+    settings = load_config(ROOT / template)
+    space = {"YCFG": settings, "os": os, "REPO_DIR": str(tmp_path), "XGB_DEVICE": "cpu",
+             "XGB_METHOD": "hist", "LGB_DEVICE": "cpu",
+             "_yaml_secret": lambda section: settings.get(section, {}).get("api_key")}
+    monkeypatch.chdir(tmp_path)
 
-    assert required
-    assert [(s, k) for s, k in required if k not in config[s]] == []
+    exec(cell, space)
+
+    assert space["CFG"]["horizons"] == settings["features"]["horizons"]
+    assert [k for k in ("fred_api_key", "eia_api_key", "alpha_vantage_api_key")
+            if space["CFG"][k] is not None] == []
     for section in ("fred", "eia", "alpha_vantage", "bcch"):
-        assert config[section]["api_key"] is None
+        assert settings[section]["api_key"] is None
