@@ -16,14 +16,29 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 
-from src.cot_data import align_cot_to_daily, parse_cot_rows
+from src.cot_data import align_cot_to_daily, fetch_cot_data, parse_cot_rows
 
 DATA = Path(__file__).resolve().parent / "data"
 ROWS = json.loads((DATA / "cftc_085692_2015_2020.json").read_text())
 ROWS_2023 = json.loads((DATA / "cftc_085692_2023.json").read_text())
+
+
+def test_the_request_is_one_the_api_accepts(monkeypatch):
+    def get(url, params, timeout):
+        # The live API answers 400, "Star selections must come at the start of
+        # the select-list", when a star follows a named field.
+        assert params["$select"].startswith("*")
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: ROWS_2023)
+
+    monkeypatch.setattr("src.cot_data.requests.get", get)
+
+    cot = fetch_cot_data("2023-01-01", "2023-04-30")
+
+    assert (cot.index[0], cot.index[-1]) == (pd.Timestamp("2023-01-03"), pd.Timestamp("2023-04-11"))
 
 
 def test_net_positions_from_the_reports():

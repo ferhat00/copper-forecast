@@ -52,7 +52,7 @@ def fetch_cot_data(start: str = "2010-01-01", end: Optional[str] = None) -> pd.D
     if end is None:
         end = pd.Timestamp.today().strftime("%Y-%m-%d")
     query = {
-        "$select": ":created_at, *",
+        "$select": "*, :created_at",
         "cftc_contract_market_code": COPPER_CONTRACT,
         "$where": f"report_date_as_yyyy_mm_dd between '{start}' and '{end}'",
         "$order": "report_date_as_yyyy_mm_dd",
