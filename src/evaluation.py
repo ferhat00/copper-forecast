@@ -6,6 +6,9 @@ Walk-forward cross-validation and forecast evaluation metrics.
 Functions
 ---------
 walk_forward_cv      : Expanding-window CV with label-overlap purging
+naive_scale          : Factor in [0, 1] that scales forecasts toward naive
+scale_toward_naive   : Apply that factor to walk-forward forecasts, learned
+                       only from outcomes already known on each date
 directional_accuracy : % of predictions with correct sign of change
 compute_metrics      : RMSE, MAE, MAPE, DA for a prediction series
 compare_models       : Run multiple forecasters through walk-forward CV
@@ -80,8 +83,8 @@ def compute_metrics(
 
     Returns
     -------
-    dict with keys: rmse, mae, mape, directional_accuracy, signal_sharpe,
-    information_ratio, rmse_skill
+    dict with keys, in table order: rmse_skill, rmse, mae, mape,
+    directional_accuracy, signal_sharpe, information_ratio
     """
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
@@ -89,14 +92,17 @@ def compute_metrics(
     mask = np.isfinite(y_true) & np.isfinite(y_pred)
     y_true, y_pred = y_true[mask], y_pred[mask]
 
-    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+    mse = float(np.mean((y_true - y_pred) ** 2))
+    rmse = float(np.sqrt(mse))
     mae = float(np.mean(np.abs(y_true - y_pred)))
 
     # RMSE skill score vs the zero-prediction (random-walk on log-returns) benchmark.
     # Naive predicts 0, so its squared error is mean(y_true**2).  A skill of 0 means
     # "as good as Naive on RMSE"; > 0 beats Naive; < 0 loses to Naive.
     naive_mse = float(np.mean(y_true ** 2))
-    rmse_skill = float(1.0 - (rmse ** 2) / naive_mse) if naive_mse > 0 else 0.0
+    # From the mean squared errors, not rmse ** 2: a naive forecast must score
+    # exactly 0, or rounding can put it above the selection gate.
+    rmse_skill = float(1.0 - mse / naive_mse) if naive_mse > 0 else 0.0
 
     # MAPE — guard against zero actuals
     nonzero = y_true != 0
@@ -117,14 +123,15 @@ def compute_metrics(
     # because the naive forecast is 0 and the excess return equals the signal return)
     information_ratio = signal_sharpe
 
+    # Insertion order is the column order of every results table.
     metrics = {
+        "rmse_skill": rmse_skill,
         "rmse": rmse,
         "mae": mae,
         "mape": mape,
         "directional_accuracy": da,
         "signal_sharpe": signal_sharpe,
         "information_ratio": information_ratio,
-        "rmse_skill": rmse_skill,
     }
     if name:
         logger.info("[%s] RMSE=%.4f  MAE=%.4f  MAPE=%.2f%%  DA=%.2f%%  Sharpe=%.2f  Skill=%.4f",
@@ -498,6 +505,7 @@ def clark_west(
 def pesaran_timmermann(
     y_true: np.ndarray | pd.Series,
     y_pred: np.ndarray | pd.Series,
+    horizon: int = 1,
 ) -> dict[str, float]:
     """Pesaran-Timmermann (1992) test of directional / sign predictability.
 
@@ -505,8 +513,12 @@ def pesaran_timmermann(
     market-timing skill).  Complements the point ``directional_accuracy`` with a
     significance level: at weekly/monthly horizons RMSE gains over the random
     walk are tiny, yet *direction* may still be predictable — and that is what a
-    long/short copper signal monetises.  Observations with ``y_true == 0`` are
-    dropped.
+    long/short copper signal monetises.  Observations with ``y_true == 0`` or a
+    zero forecast (no directional call) are dropped.
+
+    ``horizon`` (rows) corrects for overlapping h-step outcomes: the variance is
+    inflated by the Newey-West (lag ``horizon - 1``) to one-step variance ratio
+    of the sign covariance series, as the accuracy tests above do.
 
     Returns
     -------
@@ -518,7 +530,7 @@ def pesaran_timmermann(
 
     y = np.asarray(y_true, dtype=float)
     p = np.asarray(y_pred, dtype=float)
-    mask = np.isfinite(y) & np.isfinite(p) & (y != 0)
+    mask = np.isfinite(y) & np.isfinite(p) & (y != 0) & (p != 0)
     y, p = y[mask], p[mask]
     n = y.size
     out = {"pt_stat": float("nan"), "p_value": float("nan"),
@@ -545,6 +557,14 @@ def pesaran_timmermann(
         out.update(hit_rate=P, expected_hit_rate=Pstar)
         return out
     pt = (P - Pstar) / np.sqrt(denom)
+
+    # mean(d) is half of P - Pstar, so its autocorrelation is the statistic's.
+    d = (zy - py) * (zp - px)
+    gamma0 = _newey_west_long_run_var(d, 0)
+    if gamma0 > 0:
+        lrv = _newey_west_long_run_var(d, max(int(horizon) - 1, 0))
+        # Never below 1: a noisy negative autocorrelation must not sharpen p.
+        pt /= np.sqrt(max(lrv / gamma0, 1.0))
     out.update(pt_stat=float(pt), p_value=float(stats.norm.sf(pt)),
                hit_rate=P, expected_hit_rate=Pstar)
     return out
@@ -654,7 +674,8 @@ def model_confidence_set(
         if iu[0].size:
             TR = float(np.max(np.abs(t_ij[iu])))
             TR_boot = np.max(np.abs(t_boot[:, iu[0], iu[1]]), axis=1)
-            p_val = float(np.mean(TR_boot > TR))
+            # >=, so identical losses (TR and every resample 0) are not told apart.
+            p_val = float(np.mean(TR_boot >= TR))
         else:
             p_val = 1.0
 
@@ -738,7 +759,7 @@ def white_reality_check(
     for b in range(n_boot):
         db = d[idx[b]].mean(axis=0) - dbar           # recentered under the null
         Vb[b] = np.sqrt(T) * db.max()
-    out.update(reality_check_stat=V, p_value=float(np.mean(Vb > V)),
+    out.update(reality_check_stat=V, p_value=float(np.mean(Vb >= V)),
                best_model=int(dbar.argmax()))
     return out
 
@@ -1106,6 +1127,50 @@ def walk_forward_cv(
     return result
 
 
+def naive_scale(
+    y_true: np.ndarray | pd.Series,
+    y_pred: np.ndarray | pd.Series,
+    min_settled: int = 30,
+) -> float:
+    """Factor in [0, 1] that best scales past forecasts toward naive (zero).
+
+    Least squares of outcome on forecast through the origin, clipped to [0, 1]:
+    1 keeps the forecast, 0 replaces it with naive.  Pass only forecasts whose
+    outcomes are known on the date the factor is used.  With fewer than
+    ``min_settled`` of them the factor is 0.
+    """
+    y = np.asarray(y_true, dtype=float)
+    p = np.asarray(y_pred, dtype=float)
+    mask = np.isfinite(y) & np.isfinite(p)
+    y, p = y[mask], p[mask]
+    power = float(np.dot(p, p))
+    if y.size < min_settled or power <= 0:
+        return 0.0
+    return float(np.clip(np.dot(y, p) / power, 0.0, 1.0))
+
+
+def scale_toward_naive(
+    cv: pd.DataFrame, horizon: int = 1, min_settled: int = 30
+) -> pd.DataFrame:
+    """Scale a :func:`walk_forward_cv` result toward naive, without look-ahead.
+
+    Each fold gets one factor, fixed on its first row ``t`` like the fitted
+    model itself.  An h-step outcome of row ``s`` is known at ``t`` only when
+    ``s <= t - horizon``, so only those rows enter the factor.
+
+    Returns a copy of ``cv`` with ``y_pred`` scaled and a ``factor`` column.
+    """
+    y = cv["y_true"].to_numpy(dtype=float)
+    p = cv["y_pred"].to_numpy(dtype=float)
+    folds = cv["fold"].to_numpy()
+    factor = np.zeros(len(cv))
+    for fold in np.unique(folds):
+        rows = np.flatnonzero(folds == fold)
+        settled = max(rows[0] - max(horizon, 1) + 1, 0)
+        factor[rows] = naive_scale(y[:settled], p[:settled], min_settled)
+    return cv.assign(y_pred=factor * p, factor=factor)
+
+
 def _per_fold_metrics(
     cv: pd.DataFrame, horizon: int, periods_per_year: int
 ) -> pd.DataFrame:
@@ -1131,6 +1196,7 @@ def compare_models(
     periods_per_year: int = 252,
     return_folds: bool = False,
     mcs_alpha: float = 0.10,
+    scaled: bool = True,
 ):
     """Run several models through walk-forward CV and tabulate metrics.
 
@@ -1153,6 +1219,11 @@ def compare_models(
         CV parameters (see :func:`walk_forward_cv`).
     rolling_window:
         Passed through to :func:`walk_forward_cv`.  None = expanding window.
+    scaled:
+        Also score each non-naive model scaled toward naive (see
+        :func:`scale_toward_naive`), as a ``Scaled(<name>)`` row.
+        :class:`src.models_scaled.ScaledForecaster` is the fittable
+        counterpart of that row.
     return_folds:
         When True, return a third element: a long-format DataFrame of per-fold
         metrics (columns include ``model``, ``fold``, ``signal_sharpe`` …).
@@ -1165,14 +1236,22 @@ def compare_models(
     rows = []
     cv_results: dict[str, pd.DataFrame] = {}
     fold_frames: list[pd.DataFrame] = []
-    n_trials = max(len(models), 1)
+    names = [m.name for m in models]
+    n_trials = max(
+        len(names) + (sum(not _is_naive(n) for n in names) if scaled else 0), 1)
 
-    for m in models:
-        logger.info("Evaluating model: %s", m.name)
-        cv = walk_forward_cv(m, X, y, initial_train_size=initial_train_size,
-                             step_size=step_size, rolling_window=rolling_window,
-                             horizon=horizon)
-        metrics = compute_metrics(cv["y_true"], cv["y_pred"], name=m.name,
+    def _candidates():
+        for m in models:
+            logger.info("Evaluating model: %s", m.name)
+            cv = walk_forward_cv(m, X, y, initial_train_size=initial_train_size,
+                                 step_size=step_size, rolling_window=rolling_window,
+                                 horizon=horizon)
+            yield m.name, cv
+            if scaled and not _is_naive(m.name):
+                yield f"Scaled({m.name})", scale_toward_naive(cv, horizon=horizon)
+
+    for name, cv in _candidates():
+        metrics = compute_metrics(cv["y_true"], cv["y_pred"], name=name,
                                   horizon=horizon, periods_per_year=periods_per_year)
 
         # --- statistical-validity diagnostics on the pooled signal returns ---
@@ -1184,7 +1263,7 @@ def compare_models(
                                     effective_n=oa["effective_n"], horizon=horizon)
         dm = diebold_mariano(yt, yp, pred2=None, horizon=horizon, loss="squared")
         cw = clark_west(yt, yp, horizon=horizon)            # nested vs random walk
-        pt = pesaran_timmermann(yt, yp)                     # directional skill
+        pt = pesaran_timmermann(yt, yp, horizon=horizon)    # directional skill
         fold_mt = _per_fold_metrics(cv, horizon, periods_per_year)
 
         metrics["signal_sharpe_tstat"] = oa["sharpe_tstat"]
@@ -1205,11 +1284,11 @@ def compare_models(
         metrics["signal_sharpe_fold_std"] = (
             float(fold_mt["signal_sharpe"].std(ddof=1)) if len(fold_mt) > 1 else float("nan"))
 
-        metrics["model"] = m.name
+        metrics["model"] = name
         rows.append(metrics)
-        cv_results[m.name] = cv
+        cv_results[name] = cv
         if len(fold_mt):
-            fold_mt.insert(0, "model", m.name)
+            fold_mt.insert(0, "model", name)
             fold_frames.append(fold_mt)
 
     summary = pd.DataFrame(rows).set_index("model")
@@ -1302,7 +1381,7 @@ def out_of_sample_backtest(
                                 effective_n=oa["effective_n"], horizon=horizon)
     dm = diebold_mariano(yt, yp, pred2=None, horizon=horizon, loss="squared")
     cw = clark_west(yt, yp, horizon=horizon)
-    pt = pesaran_timmermann(yt, yp)
+    pt = pesaran_timmermann(yt, yp, horizon=horizon)
     metrics["signal_sharpe_tstat"] = oa["sharpe_tstat"]
     metrics["signal_sharpe_pvalue"] = oa["p_value"]
     metrics["signal_sharpe_ci_low"] = oa["sharpe_ci_low"]
@@ -1331,6 +1410,14 @@ _HIGHER_IS_BETTER = {
 }
 
 
+_NAIVE_NAME = "Naive (RW)"  # src.models.NaiveModel.name
+
+
+def _is_naive(name) -> bool:
+    # A prefix, not a substring: ensembles list "Naive (RW)" among their members.
+    return str(name).lower().startswith("naive")
+
+
 def select_best_model(
     summary: pd.DataFrame,
     criterion: str = "deflated_sharpe",
@@ -1342,19 +1429,16 @@ def select_best_model(
 ) -> dict:
     """Pick a model robustly from a :func:`compare_models` / OOS summary.
 
-    The notebooks currently do ``summary['signal_sharpe'].idxmax()`` on a single
-    short holdout — i.e. they select the *max of N noisy estimates*, which is an
-    upward-biased estimator and the single biggest source of optimism on the
-    weekly / monthly horizons.  This helper instead:
+    Taking the highest Sharpe on a short holdout selects the *max of N noisy
+    estimates*, which is upward-biased.  This helper instead:
 
-    1. **Gates on significance** — when ``require_beats_naive`` and the gate
-       p-value column exists, only models that beat the naive random-walk at
-       level ``alpha`` are eligible.  If none qualify, it falls back to the naive
-       model and says so in ``reason``.  ``gate_test`` selects the test:
-       ``"clark_west"`` (the *correct* test when the candidate nests the RW —
-       every regression does — uses ``cw_pvalue_vs_naive``) or
-       ``"diebold_mariano"`` (``dm_pvalue_vs_naive``; biased/invalid for nested
-       models, kept as the backward-compatible default).
+    1. **Gates on beating naive** — when ``require_beats_naive``, a model is
+       eligible only if its ``rmse_skill`` is above 0 *and* a one-sided test
+       says it beats the random walk at level ``alpha``.  If none qualify, or
+       either column is missing, the result is naive and ``reason`` says so.
+       ``gate_test`` selects the test: ``"clark_west"`` (the *correct* test when
+       the candidate nests the RW, ``cw_pvalue_vs_naive``) or
+       ``"diebold_mariano"`` (default, ``dm_pvalue_vs_naive``).
     2. **Ranks by a selection-aware criterion** — defaults to ``deflated_sharpe``
        (selection-bias corrected) rather than the raw Sharpe.
     3. **Optional one-standard-error rule** — among eligible models, prefer the
@@ -1370,21 +1454,18 @@ def select_best_model(
     criterion:
         Column to rank by.  See ``_HIGHER_IS_BETTER`` for direction handling.
     alpha:
-        Significance level for the naive-beating gate.
+        One-sided significance level for the naive-beating gate.
     require_beats_naive:
-        If True and ``dm_pvalue_vs_naive`` is present, restrict to significant
-        models (falling back to naive when none qualify).
+        If True, restrict to models that beat naive (falling back to naive when
+        none qualify).
     naive_name:
         Index label of the naive model (used for fallback / exclusion).  When
-        None, a row whose name contains "naive" is auto-detected.
+        None, a row whose name starts with "naive" is auto-detected, and
+        ``"Naive (RW)"`` is returned on fallback if there is no such row.
     one_se_rule:
         Apply the one-standard-error tie-break (needs ``signal_sharpe_fold_std``).
     gate_test:
-        Which nested-vs-naive test gates eligibility: ``"clark_west"`` (correct
-        for RW-nested models) or ``"diebold_mariano"`` (default, backward
-        compatible).  Resolves to the ``cw_pvalue_vs_naive`` /
-        ``dm_pvalue_vs_naive`` column; if that column is absent the gate is
-        skipped (all models eligible).
+        ``"clark_west"`` or ``"diebold_mariano"`` (default).
 
     Returns
     -------
@@ -1403,32 +1484,41 @@ def select_best_model(
 
     # Identify the naive row for fallback / exclusion.
     if naive_name is None:
-        cand = [ix for ix in summary.index if "naive" in str(ix).lower()]
+        cand = [ix for ix in summary.index if _is_naive(ix)]
         naive_name = cand[0] if cand else None
 
     eligible = ranking
     fell_back = False
     reason_bits = [f"ranked by {criterion} ({'higher' if higher else 'lower'}=better)"]
 
-    _gate_cols = {"clark_west": "cw_pvalue_vs_naive",
-                  "diebold_mariano": "dm_pvalue_vs_naive"}
-    gate_col = _gate_cols.get(gate_test, "dm_pvalue_vs_naive")
-    gate_label = "CW" if gate_col == "cw_pvalue_vs_naive" else "DM"
+    if require_beats_naive:
+        if gate_test == "clark_west":
+            gate_col, gate_label = "cw_pvalue_vs_naive", "CW"
+        elif gate_test == "diebold_mariano":
+            gate_col, gate_label = "dm_pvalue_vs_naive", "DM"
+        else:
+            raise ValueError(
+                f"unknown gate_test {gate_test!r} (use 'clark_west' or 'diebold_mariano')")
 
-    if require_beats_naive and gate_col in summary.columns:
-        sig = ranking[ranking[gate_col] < alpha]
+        if gate_col in summary.columns and "rmse_skill" in summary.columns:
+            p_value = ranking[gate_col]
+            if gate_test == "diebold_mariano":
+                # The column is two-sided.  With skill > 0 the loss difference
+                # favours the model, so its one-sided p-value is half.
+                p_value = p_value / 2.0
+            sig = ranking[(ranking["rmse_skill"] > 0) & (p_value < alpha)]
+        else:
+            sig = ranking.iloc[:0]
         # The naive model trivially ties itself — never count it as "beating".
         if naive_name is not None:
             sig = sig.drop(index=naive_name, errors="ignore")
         if len(sig) == 0:
             fell_back = True
-            best = naive_name if naive_name is not None else ranking.index[0]
             reason_bits.append(
-                f"no model beats naive at alpha={alpha} ({gate_label}) -> fall back to "
-                f"{'naive' if naive_name else 'best-by-criterion'}")
+                f"no model beats naive at alpha={alpha} ({gate_label}) -> fall back to naive")
             return {
-                "best": best, "criterion": criterion,
-                "qualified": [], "ranking": ranking,
+                "best": naive_name if naive_name is not None else _NAIVE_NAME,
+                "criterion": criterion, "qualified": [], "ranking": ranking,
                 "fell_back": fell_back, "reason": "; ".join(reason_bits),
             }
         eligible = sig
@@ -1504,8 +1594,10 @@ def nested_cv_select(
     inner_initial_train_size, inner_step_size, inner_rolling_window:
         Inner :func:`walk_forward_cv` parameters.  Sensible defaults are derived
         per fold when left as None.
-    criterion, alpha, require_beats_naive:
-        Forwarded to :func:`select_best_model` for the inner pick.
+    criterion, alpha, require_beats_naive, gate_test:
+        Forwarded to :func:`select_best_model` for the inner pick.  The inner
+        CV also offers each model scaled toward naive; the fallback is naive
+        whether or not it is among ``model_factories``.
 
     Returns
     -------
@@ -1517,6 +1609,10 @@ def nested_cv_select(
         overlap-aware Sharpe CI, deflated Sharpe, DM-vs-naive p-value);
         ``n_outer`` — number of outer folds actually scored.
     """
+    # Imported here: both modules import this one.
+    from src.models import NaiveModel
+    from src.models_scaled import ScaledForecaster
+
     if len(model_factories) < 2:
         raise ValueError("Provide at least 2 model factories")
 
@@ -1556,7 +1652,12 @@ def nested_cv_select(
 
         # Refit a FRESH instance of the chosen model on the (purged) outer-train
         # block, then grade it on the untouched outer-test fold.
-        model = name2factory[chosen]()
+        if chosen.startswith("Scaled("):
+            model = ScaledForecaster(
+                name2factory[chosen.removeprefix("Scaled(").removesuffix(")")](),
+                horizon=horizon, oof_initial_size=init, oof_step=step)
+        else:
+            model = name2factory.get(chosen, NaiveModel)()
         model.fit(X_tr, y_tr)
         preds = model.predict(X_te)
         for idx, yt, yp in zip(X_te.index, y_te.values, preds, strict=False):
@@ -1572,11 +1673,11 @@ def nested_cv_select(
     pooled = compute_metrics(yt, yp, horizon=horizon, periods_per_year=periods_per_year)
     sig = np.sign(yp) * yt
     oa = overlap_aware_sharpe(sig, horizon=horizon, periods_per_year=periods_per_year)
-    dsr = deflated_sharpe_ratio(sig, n_trials=len(model_factories),
+    dsr = deflated_sharpe_ratio(sig, n_trials=len(inner_summary),
                                 effective_n=oa["effective_n"], horizon=horizon)
     dm = diebold_mariano(yt, yp, pred2=None, horizon=horizon, loss="squared")
     cw = clark_west(yt, yp, horizon=horizon)
-    pt = pesaran_timmermann(yt, yp)
+    pt = pesaran_timmermann(yt, yp, horizon=horizon)
     pooled.update(
         signal_sharpe_ci_low=oa["sharpe_ci_low"],
         signal_sharpe_ci_high=oa["sharpe_ci_high"],

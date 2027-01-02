@@ -157,7 +157,7 @@ def test_compare_models_back_compatible_and_enriched():
         models, X, y, initial_train_size=120, step_size=20, horizon=5,
         periods_per_year=252)
     # back-compatible 2-tuple and original columns preserved
-    assert set(cv_results) == {"Naive (RW)", "Linear (Ridge)"}
+    assert set(cv_results) == {"Naive (RW)", "Linear (Ridge)", "Scaled(Linear (Ridge))"}
     for col in ("rmse", "directional_accuracy", "signal_sharpe", "rmse_skill"):
         assert col in summary.columns
     # new diagnostic columns present
@@ -175,7 +175,7 @@ def test_compare_models_return_folds():
     assert len(out) == 3
     _, _, fold_metrics = out
     assert {"model", "fold", "signal_sharpe"}.issubset(fold_metrics.columns)
-    assert fold_metrics["model"].nunique() == 2
+    assert fold_metrics["model"].nunique() == 3
 
 
 def test_oos_backtest_has_selection_diagnostics():
@@ -202,11 +202,11 @@ def test_select_prefers_deflated_over_raw_sharpe():
     # Model B is the robust winner.
     summary = _summary([
         {"model": "A", "signal_sharpe": 1.9, "deflated_sharpe": 0.40,
-         "dm_pvalue_vs_naive": 0.02},
+         "dm_pvalue_vs_naive": 0.02, "rmse_skill": 0.03},
         {"model": "B", "signal_sharpe": 1.1, "deflated_sharpe": 0.80,
-         "dm_pvalue_vs_naive": 0.01},
+         "dm_pvalue_vs_naive": 0.01, "rmse_skill": 0.04},
         {"model": "Naive (RW)", "signal_sharpe": 0.0, "deflated_sharpe": 0.50,
-         "dm_pvalue_vs_naive": 1.0},
+         "dm_pvalue_vs_naive": 1.0, "rmse_skill": 0.0},
     ])
     res = select_best_model(summary, criterion="deflated_sharpe", alpha=0.10)
     assert res["best"] == "B"
@@ -215,9 +215,9 @@ def test_select_prefers_deflated_over_raw_sharpe():
 
 def test_select_falls_back_to_naive_when_none_significant():
     summary = _summary([
-        {"model": "A", "deflated_sharpe": 0.55, "dm_pvalue_vs_naive": 0.40},
-        {"model": "B", "deflated_sharpe": 0.52, "dm_pvalue_vs_naive": 0.60},
-        {"model": "Naive (RW)", "deflated_sharpe": 0.50, "dm_pvalue_vs_naive": 1.0},
+        {"model": "A", "deflated_sharpe": 0.55, "dm_pvalue_vs_naive": 0.40, "rmse_skill": 0.02},
+        {"model": "B", "deflated_sharpe": 0.52, "dm_pvalue_vs_naive": 0.60, "rmse_skill": 0.01},
+        {"model": "Naive (RW)", "deflated_sharpe": 0.50, "dm_pvalue_vs_naive": 1.0, "rmse_skill": 0.0},
     ])
     res = select_best_model(summary, alpha=0.10)
     assert res["fell_back"] is True
@@ -249,7 +249,8 @@ def test_nested_cv_structure_and_no_leakage():
     assert {"y_true", "y_pred", "fold", "chosen"}.issubset(oos.columns)
     assert np.isfinite(oos["y_pred"].to_numpy()).all()
     # Outer-test rows are graded out-of-sample: every chosen label is valid.
-    assert set(res["chosen_per_fold"]).issubset({"Naive (RW)", "Linear (Ridge)"})
+    assert set(res["chosen_per_fold"]).issubset(
+        {"Naive (RW)", "Linear (Ridge)", "Scaled(Linear (Ridge))"})
 
 
 def test_nested_cv_requires_two_models():
