@@ -6,6 +6,7 @@ scipy==1.17.1
 
 # Data ingestion
 yfinance==1.9.0
+pandas_market_calendars==5.7.3
 fredapi==0.5.2
 requests==2.34.2
 PyYAML==6.0.5

@@ -444,7 +444,10 @@ def build_features(
     # -----------------------------------------------------------------------
     # Macro / fundamental features
     # -----------------------------------------------------------------------
-    if "indpro" in df.columns:
+    if "indpro_yoy" in df.columns:
+        # load_data's rate compares two months of one release.
+        series["indpro_yoy"] = df["indpro_yoy"]
+    elif "indpro" in df.columns:
         series["indpro_yoy"] = df["indpro"].pct_change(yoy_periods)
 
     if "real_yield_10y" in df.columns:
@@ -522,6 +525,7 @@ def split_features_targets(
     horizon_unit: str = "d",
     target_kind: str = "ret",
     min_col_coverage: float = 0.0,
+    coverage_holdout: int = 0,
 ) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
     """Separate features, target return series, and target price series.
 
@@ -549,6 +553,10 @@ def split_features_targets(
         preserves the original behaviour.  Trade-off: a higher value keeps more
         rows but fewer columns; a lower value keeps more columns but truncates
         to the shortest survivor.
+
+    coverage_holdout:
+        Final rows left out of that measure, so a holdout does not choose the
+        columns.
 
     Returns
     -------
@@ -589,7 +597,8 @@ def split_features_targets(
         # Coverage guard: drop short-history columns before the row-wise all()
         # so one late-starting series can't collapse the long-history core.
         if min_col_coverage > 0.0 and target_ok.any():
-            coverage = X.loc[target_ok].notna().mean()
+            seen = X.loc[target_ok]
+            coverage = seen.iloc[:len(seen) - coverage_holdout].notna().mean()
             keep = coverage[coverage >= min_col_coverage].index
             dropped = [c for c in X.columns if c not in keep]
             if dropped:

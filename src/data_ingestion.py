@@ -17,7 +17,7 @@ dxy                 Yahoo DX-Y.NYB                dollar level and returns, ECT
 usd_cny             Yahoo USDCNY=X                yuan level, ECT
 sp500               Yahoo ^GSPC                   equity returns
 vix                 Yahoo ^VIX                    volatility forecasting
-indpro              FRED INDPRO vintages (key)    industrial production growth
+indpro_yoy          FRED INDPRO vintages (key)    industrial production growth
 real_yield_10y      FRED DFII10 (needs a key)     real yield level and changes
 inflation_be_10y    FRED T10YIE (needs a key)     inflation breakeven
 commercial_net etc. CFTC contract 085692 (daily)  copper positioning
@@ -26,16 +26,15 @@ commercial_net etc. CFTC contract 085692 (daily)  copper positioning
 Alpha Vantage, EIA, exchange inventory, Chile export and futures-basis columns
 are loaded only when asked for.
 
-Each series is placed on the date it is taken to be known.  Only INDPRO is read
-as it stood then (ALFRED vintages), as a chained index whose level and
-year-over-year change differ from the published figures.  Other revised series
-hold the provider's current values at an assumed publication lag, and CFTC
-release dates are assumed or hand-listed (:mod:`src.cot_data`).  Whether an input
-is used is judged as of the run's last row: one that is empty, has ended, or covers
-too little of the rows is left out with a warning.  That choice can differ
-between two run dates, and with it which rows are complete.  A source that fails
-contributes nothing (never a made-up series), and ``load_data`` stops when the
-copper price is missing, lacks the last completed session or is too short.
+Each series is placed on the date it is taken to be known.  Industrial
+production growth is the ratio of two observation months within the ALFRED
+vintage of that date, and positioning uses the publication time the CFTC's API
+records.  Other revised series hold the provider's current values at an assumed
+publication lag.  An input that is empty, has ended, or covers too little of the
+rows is left out with a warning, judged at the last row or, with
+``holdout_rows``, at the training cutoff.  A source that fails contributes
+nothing (never a made-up series), and ``load_data`` stops when the copper price
+is missing, lacks the last completed session or is too short.
 
 ``freq="B"`` (default) returns one row per copper trading day.  ``freq="M"``
 returns one row per complete month, dated at month end (last for prices, mean for
@@ -50,8 +49,8 @@ from typing import Optional
 from urllib.parse import quote_plus
 
 import pandas as pd
+import pandas_market_calendars as mcal
 import yfinance as yf
-from pandas.tseries.holiday import AbstractHolidayCalendar, GoodFriday, USFederalHolidayCalendar
 
 logger = logging.getLogger(__name__)
 
@@ -146,40 +145,34 @@ PUBLICATION_LAGS: dict[str, int] = {
 FRED_VINTAGE_SERIES: set[str] = {"INDPRO"}
 
 # Bumped when the loader's output changes, so notebook caches are rebuilt.
-LOADER_VERSION = "2"
+LOADER_VERSION = "3"
 
 _EXCHANGE_TZ = "America/New_York"
-# HG trades until 17:00 New York time; the hour after lets Yahoo finish the bar.
-_SESSION_DONE_HOUR = 18
+# Time after the exchange's close for Yahoo to finish the day's bar.
+_BAR_DELAY = pd.Timedelta(hours=1)
 
 # Price columns where zero or less is a bad print.  Crude oil is not listed: it
 # settled below zero on 20 April 2020.
 _POSITIVE_COLUMNS = ("copper_price", "gold", "aluminium", "dxy", "usd_cny", "sp500", "vix")
 
 
-class _ExchangeHolidays(AbstractHolidayCalendar):
-    """Days COMEX copper may have no settlement."""
-
-    rules = [r for r in USFederalHolidayCalendar.rules
-             if r.name not in ("Columbus Day", "Veterans Day")] + [GoodFriday]
-
-
-_SESSION_DAY = pd.offsets.CustomBusinessDay(calendar=_ExchangeHolidays())
-
-
-def _latest_closed_date(now: Optional[pd.Timestamp] = None) -> pd.Timestamp:
-    """The latest date whose trading, if any, is over."""
-    now = pd.Timestamp.now(tz=_EXCHANGE_TZ) if now is None else now.tz_convert(_EXCHANGE_TZ)
-    today = now.tz_localize(None).normalize()
-    return today if now.hour >= _SESSION_DONE_HOUR else today - pd.Timedelta(days=1)
+def _session_closes(first: pd.Timestamp, last: pd.Timestamp) -> pd.Series:
+    """Closing time of each CME trade date in the range, indexed by date."""
+    return mcal.get_calendar("CME_TradeDate").schedule(first, last)["market_close"]
 
 
 def expected_session(end: Optional[str] = None, now: Optional[pd.Timestamp] = None) -> pd.Timestamp:
     """The last completed copper session before ``end`` (default: as of now)."""
-    latest = _latest_closed_date(now)
+    now = pd.Timestamp.now(tz="UTC") if now is None else now
+    last = now.tz_convert(_EXCHANGE_TZ).tz_localize(None).normalize()
     if end:
-        latest = min(latest, pd.Timestamp(end).normalize() - pd.Timedelta(days=1))
-    return _SESSION_DAY.rollback(latest)
+        last = min(last, pd.Timestamp(end).normalize() - pd.Timedelta(days=1))
+    closes = _session_closes(last - pd.Timedelta(days=14), last)
+    return closes[closes + _BAR_DELAY <= now].index[-1]
+
+
+def _next_session(day: pd.Timestamp) -> pd.Timestamp:
+    return _session_closes(day + pd.Timedelta(days=1), day + pd.Timedelta(days=14)).index[0]
 
 
 def cache_tag(end: Optional[str] = None) -> str:
@@ -188,7 +181,7 @@ def cache_tag(end: Optional[str] = None) -> str:
 
 
 FRED_SERIES: dict[str, str] = {
-    "indpro":           "INDPRO",   # Industrial Production Index (monthly)
+    "indpro_yoy":       "INDPRO",   # year-over-year growth of the monthly index
     "real_yield_10y":   "DFII10",   # 10-year TIPS yield
     "inflation_be_10y": "T10YIE",   # 10-year breakeven inflation
 }
@@ -398,8 +391,9 @@ def fetch_fred(
     -------
     pd.DataFrame
         Observations at their reference dates, except the revised series in
-        ``FRED_VINTAGE_SERIES``, which are indexed by the day they were known
-        (see :func:`_as_known`).  Empty, or without a column, for whatever could
+        ``FRED_VINTAGE_SERIES``, which come back as year-over-year growth indexed
+        by the day it was known (see :func:`_yearly_growth`).  Empty, or without
+        a column, for whatever could
         not be fetched.
     """
     import os
@@ -421,7 +415,7 @@ def fetch_fred(
             for col, sid in series.items():
                 try:
                     if sid in FRED_VINTAGE_SERIES:
-                        s = _as_known(fred.get_series_all_releases(
+                        s = _yearly_growth(fred.get_series_all_releases(
                             sid, realtime_start=start, realtime_end=min(end, yesterday)))
                     else:
                         s = fred.get_series(sid, observation_start=start, observation_end=end)
@@ -444,29 +438,24 @@ def fetch_fred(
     return df
 
 
-def _as_known(releases: pd.DataFrame) -> pd.Series:
-    """The newest figure of a revised series, as it stood on each release day.
+def _yearly_growth(releases: pd.DataFrame) -> pd.Series:
+    """Year-over-year growth of a revised series, as it stood on each release day.
 
-    ``releases`` is ALFRED's ``realtime_start``, ``date``, ``value`` rows.  The
-    result is indexed by the business day after each release.  It starts at the
-    figure first seen and then grows by the change each vintage reports between
-    the newest month and the one shown before, so a re-based index does not look
-    like a jump in output.
+    ``releases`` is ALFRED's ``realtime_start``, ``date``, ``value`` rows.  Both
+    months of each ratio come from the same vintage, so revisions and re-basing
+    do not look like output.  Indexed by the business day after each release.
     """
     rows = releases.dropna(subset=["value"])
     vintage: dict[pd.Timestamp, float] = {}
-    level: dict[pd.Timestamp, float] = {}
-    known: dict[pd.Timestamp, float] = {}
+    growth: dict[pd.Timestamp, float] = {}
     for released, group in rows.groupby("realtime_start", sort=True):
         vintage.update({pd.Timestamp(d): float(v) for d, v in zip(group["date"], group["value"])})
         newest = max(vintage)
-        if not level:
-            level.update(vintage)  # the first vintage sets the scale
-        previous = max((month for month in level if month < newest), default=None)
-        level[newest] = (vintage[newest] if previous is None
-                         else level[previous] * vintage[newest] / vintage[previous])
-        known[pd.Timestamp(released) + pd.offsets.BDay(1)] = level[newest]
-    return pd.Series(known, dtype=float)
+        year_ago = newest - pd.DateOffset(years=1)
+        if year_ago in vintage:
+            known = pd.Timestamp(released) + pd.offsets.BDay(1)
+            growth[known] = vintage[newest] / vintage[year_ago] - 1
+    return pd.Series(growth, dtype=float)
 
 
 def fetch_alpha_vantage(
@@ -987,6 +976,7 @@ def load_data(
     lme_basis_csv: Optional[str] = None,
     monthly_agg_overrides: Optional[dict[str, str]] = None,
     min_rows: Optional[int] = None,
+    holdout_rows: int = 0,
 ) -> pd.DataFrame:
     """Fetch the inputs and place each on the rows where it is taken to be known.
 
@@ -1013,6 +1003,11 @@ def load_data(
     pd.DataFrame
         One row per copper trading day, or per complete month.
 
+    holdout_rows:
+        Final rows with no say in which inputs are kept.  A comparison passes
+        its holdout plus the longest horizon, which fixes the columns at the
+        training cutoff.  Zero chooses the inputs for the latest row.
+
     Raises
     ------
     ValueError
@@ -1022,17 +1017,14 @@ def load_data(
     if freq not in {"B", "M"}:
         raise ValueError(f"freq must be 'B' (business-daily) or 'M' (monthly); got {freq!r}")
     expected = expected_session(end)
-    latest = _latest_closed_date()
-    if end:
-        latest = min(latest, pd.Timestamp(end) - pd.Timedelta(days=1))
     # Yahoo's end is exclusive and defaults to the computer's date, which can
     # still be the date of a session that has closed.
-    price_end = end or (latest + pd.Timedelta(days=1)).date().isoformat()
+    price_end = end or (expected + pd.Timedelta(days=1)).date().isoformat()
     # Early observations so the first rows already have a released value.
     warmup = (pd.Timestamp(start) - pd.DateOffset(months=4)).date().isoformat()
 
     market = fetch_yfinance(start=start, end=price_end)
-    market = _valid_prices(market.loc[market.index <= latest].sort_index())
+    market = _valid_prices(market.loc[market.index <= expected].sort_index())
     if "copper_price" not in market.columns or market["copper_price"].dropna().empty:
         raise ValueError("load_data: no copper price from Yahoo (HG=F)")
     copper = market["copper_price"].dropna()
@@ -1067,6 +1059,17 @@ def load_data(
     for frame in sources:
         inputs += [(col, frame[col], None) for col in frame.columns]
 
+    # Rows after the cutoff have no say in which inputs are kept.
+    rows = calendar
+    if freq == "M":
+        # A month is complete once no session of it remains.
+        following = _next_session(expected)
+        rows = calendar[calendar + pd.offsets.MonthEnd(0) < following]
+        rows = rows[~rows.to_period("M").duplicated(keep="last")]
+    if not 0 <= holdout_rows < len(rows):
+        raise ValueError(f"load_data: holdout_rows must be below the {len(rows)} rows")
+    cutoff = rows[-1 - holdout_rows]
+
     for col, raw, on_market_days in inputs:
         observations = raw.replace([float("inf"), float("-inf")], float("nan")).dropna().sort_index()
         released = _as_released(observations, PUBLICATION_LAGS.get(col, 0))
@@ -1076,35 +1079,36 @@ def load_data(
             values = on_market_days.loc[calendar]
         else:
             values = _on_rows(released, calendar)
-        problem = _input_problem(released, values)
+        problem = _input_problem(released.loc[:cutoff], values.loc[:cutoff])
         if problem:
             logger.warning("load_data: leaving out %s (%s)", col, problem)
         else:
             columns[col] = values
 
     if include_cot and freq == "B":
-        from src.cot_data import align_cot_to_daily, fetch_cot_data, release_dates
+        from src.cot_data import align_cot_to_daily, fetch_cot_data
         cot = fetch_cot_data(start=warmup, end=end)
         if cot.empty:
             logger.warning("load_data: leaving out positioning (no observations)")
         else:
-            observations = cot["noncommercial_net"].dropna()
-            _log_series("positioning", observations)
+            _log_series("positioning", cot["noncommercial_net"])
             aligned = align_cot_to_daily(cot, calendar)
-            public = release_dates(observations.index)
-            problem = _input_problem(
-                observations.set_axis(public).sort_index().loc[:calendar[-1]],
-                aligned["noncommercial_net"])
-            if problem:
-                logger.warning("load_data: leaving out positioning (%s)", problem)
+            # Raw data, not a model feature, so earlier rows may be blank.
+            public = cot["published"][cot["published"] < calendar[-1]]
+            if public.empty:
+                logger.warning(
+                    "load_data: leaving out positioning (none published by the last row)")
+            elif (calendar[-1] - public.max()).days > _MAX_AGE_DAYS["weekly"]:
+                logger.warning("load_data: leaving out positioning (ended: last release %s)",
+                               f"{public.max():%Y-%m-%d}")
             else:
-                columns.update(aligned.items())
+                for col in aligned.columns:
+                    columns[col] = aligned[col]
 
     df = pd.DataFrame(columns, index=calendar)
     if freq == "M":
         df = _resample_to_month_end(df, overrides=monthly_agg_overrides)
-        # A month is complete once no session of it remains.
-        df = df.loc[df.index < expected + _SESSION_DAY].dropna(subset=["copper_price"])
+        df = df.loc[df.index < following].dropna(subset=["copper_price"])
         # Bridge an isolated empty month, never a longer gap.
         df = df.ffill(limit=2)
 

@@ -7,16 +7,18 @@ source, and monthly rows reach the latest full month".
 
 tests/data holds recorded observations: Yahoo prices (2015-09 to 2020-12,
 copper already in $/t), FRED series including the China manufacturing index that
-ended in December 2018, INDPRO's ALFRED vintages, CFTC reports for contract
-085692, and EIA API v2 rows.
+ended in December 2018, INDPRO's ALFRED vintages (observations from 2014), CFTC reports for contract
+085692 with their ``:created_at``, and EIA API v2 rows.
 ``lumber`` is Yahoo's LBS=F, which returns nothing.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -116,7 +118,8 @@ def test_monthly_rows_reach_the_latest_full_month_with_an_ended_and_an_empty_inp
     assert "china_mfg_prod" not in df and "lumber" not in df
     assert "leaving out china_mfg_prod (ended: last release 2018-12-01)" in caplog.text
     assert "leaving out lumber (no observations)" in caplog.text
-    assert "load_data: indpro: 73 rows, last 2020-12-16" in caplog.text
+    # 73 recorded releases; the first, 15 May 2015, carries no month a year back.
+    assert "load_data: indpro_yoy: 72 rows, last 2020-12-16" in caplog.text
     assert "load_data: china_mfg_prod: 40 rows, last 2018-12-01" in caplog.text
     X = features(df, MONTHLY)
     X = X[[c for c in X.columns if not c.startswith("target_")]].dropna()
@@ -188,8 +191,9 @@ def test_it_stops_on_a_stale_copper_price_or_too_few_rows(sources):
 @pytest.mark.parametrize("freq", ["B", "M"])
 def test_with_no_end_date_the_session_just_closed_is_requested(sources, freq):
     evening = pd.Timestamp("2020-12-31 18:30", tz="America/New_York")
-    closed = data_ingestion._latest_closed_date
-    sources.setattr(data_ingestion, "_latest_closed_date", lambda now=None: closed(evening))
+    expected = data_ingestion.expected_session
+    sources.setattr(data_ingestion, "expected_session",
+                    lambda end=None, now=None: expected(end, evening))
     served = data_ingestion.fetch_yfinance
 
     def yahoo(start, end=None, tickers=None):
@@ -207,44 +211,14 @@ def test_with_no_end_date_the_session_just_closed_is_requested(sources, freq):
         load(freq, end=None)
 
 
-def test_industrial_production_moves_on_its_release_day(sources):
-    daily = load("B")["indpro"]
-    vintage = VINTAGES[VINTAGES.realtime_start <= "2019-02-15"].groupby("date")["value"].last()
+def test_industrial_production_growth_moves_on_its_release_day(sources):
+    growth = load("B")["indpro_yoy"]
 
-    # The Federal Reserve published January 2019 on Friday 15 February: the
-    # 0.6 % fall it reported (against December in that same vintage) is on the
-    # next trading day, not before.
-    step = vintage["2019-01-01"] / vintage["2018-12-01"]
-    assert step < 0.999
-    assert daily["2019-02-19"] / daily["2019-02-15"] == pytest.approx(step, rel=1e-12)
-
-
-def test_a_re_based_index_is_not_a_fall_in_output():
-    # ALFRED: April 2021 as published on 14 May (2012 = 100) and on 28 May (2017 = 100).
-    releases = pd.DataFrame(
-        [("2021-05-14", "2021-03-01", 105.6005), ("2021-05-14", "2021-04-01", 106.3251),
-         ("2021-05-28", "2021-03-01", 99.5614), ("2021-05-28", "2021-04-01", 99.6397),
-         ("2021-06-15", "2021-05-01", 99.9202)],
-        columns=["realtime_start", "date", "value"])
-    releases[["realtime_start", "date"]] = releases[["realtime_start", "date"]].apply(pd.to_datetime)
-
-    known = data_ingestion._as_known(releases)
-
-    assert known["2021-05-17"] == 106.3251
-    assert known["2021-05-31"] == pytest.approx(105.6005 * 99.6397 / 99.5614)
-    assert known["2021-06-16"] == pytest.approx(known["2021-05-31"] * 99.9202 / 99.6397)
-
-
-def test_a_report_the_cftc_published_late_waits_for_its_publication(sources):
-    net = load("B")["noncommercial_net"]
-    rows = {r["report_date_as_yyyy_mm_dd"][:10]:
-            int(r["noncomm_positions_long_all"]) - int(r["noncomm_positions_short_all"])
-            for r in COT_ROWS}
-
-    # 24 December 2018 was published on 1 February 2019, after the shutdown.
-    assert net["2018-12-31"] == rows["2018-12-18"]
-    assert net["2019-02-01"] == rows["2018-12-18"]
-    assert net["2019-02-04"] == rows["2018-12-24"]
+    # January 2019 against January 2018, both as the Federal Reserve published
+    # them on Friday 15 February 2019 (109.4447 and 105.4371).  The next trading
+    # day is Tuesday the 19th; until then the December figure stands.
+    assert growth["2019-02-15"] == pytest.approx(109.9487 / 105.7698 - 1, rel=1e-12)
+    assert growth["2019-02-19"] == pytest.approx(109.4447 / 105.4371 - 1, rel=1e-12)
 
 
 def test_a_missing_final_session_stops_the_load(sources):
@@ -354,6 +328,7 @@ def test_a_notebook_ignores_an_old_cache_and_follows_the_basis_switch(
     code = code.replace('ff"{OUT}/', 'f"{OUT}/')
     cfg = dict(start_date="2010-01-01", end_date=None, freq="M", include_cot=False,
                cache_dir=str(tmp_path), include_lme_inventory=False,
+               holdout_size=12, horizons=[1, 3],
                include_shfe_inventory=False, include_chile_supply=False,
                fred_api_key=None, eia_api_key=None, alpha_vantage_api_key=None,
                bcch_api_key=None)
@@ -371,6 +346,7 @@ def test_a_notebook_ignores_an_old_cache_and_follows_the_basis_switch(
 
     assert len(asked) == 1
     assert not asked[0].get("include_lme_basis", False)
+    assert asked[0]["holdout_rows"] == 15
 
     # A cache the current loader wrote is reused until the loader changes.
     exec(code, space)
@@ -380,41 +356,123 @@ def test_a_notebook_ignores_an_old_cache_and_follows_the_basis_switch(
     assert len(asked) == 2
 
 
+def test_the_monthly_review_fixes_its_inputs_at_the_training_cutoff(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "monthly_review", ROOT / "scripts" / "run_monthly_review.py")
+    review = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(review)
+    asked = {}
+
+    def stop_at_the_load(**kwargs):
+        asked.update(kwargs)
+        raise StopIteration
+
+    monkeypatch.setattr(review, "load_data", stop_at_the_load)
+    monkeypatch.setattr(review, "_load_cfg", lambda: load_config(ROOT / MONTHLY))
+
+    with pytest.raises(StopIteration):
+        review.main()
+
+    # The template's 24-month holdout plus its 12-month longest horizon.
+    assert asked["holdout_rows"] == 36
+
+
 def test_a_daily_yield_is_known_the_next_day(sources):
     yields = FRED["real_yield_10y"]
     assert load("B").loc["2019-06-25", "real_yield_10y"] == yields["2019-06-24"]
     assert yields["2019-06-24"] != yields["2019-06-25"]
 
 
-def test_daily_rows_carry_copper_positioning_once_released(sources):
-    net = load("B")["noncommercial_net"]
-    # Copper's 25 June 2019 count, public on Friday 28 June.
-    assert net["2019-06-28"] == -24097
-    assert net["2019-07-01"] == -25033
+def test_rows_older_than_the_cftcs_publication_carry_no_positioning(sources, caplog):
+    df = load("B")
+
+    # The CFTC published these 2015-2020 reports on 13 September 2022.
+    assert "noncommercial_net" not in df
+    assert "leaving out positioning (none published by the last row)" in caplog.text
 
 
-@pytest.mark.parametrize("freq, template, cut, last_row", [
-    ("M", MONTHLY, "2020-07-01", "2020-06-30"),
-    ("B", WEEKLY, "2019-07-01", "2019-06-28"),
+def notebook_inputs(notebook, df_raw, settings):
+    """Run a notebook's own feature cells and return the matrix its models get."""
+    cells = json.loads((ROOT / notebook).read_text(encoding="utf-8"))["cells"]
+    code = ["".join(c["source"]) for c in cells if c["cell_type"] == "code"]
+    wanted = ("df_aug, coint_results = add_cointegration_features(",
+              "regime_detector = RegimeDetector(", "feats = build_features(",
+              "X, y_ret, y_price = split_features_targets(")
+    space = {"CFG": settings, "df_raw": df_raw, "np": np, "pd": pd,
+             "add_cointegration_features": add_cointegration_features,
+             "build_features": build_features, "RegimeDetector": RegimeDetector,
+             "split_features_targets": split_features_targets,
+             "plot_regime_overlay": lambda *_: SimpleNamespace(show=lambda: None)}
+    for start in wanted:
+        exec(next(cell for cell in code if start in cell), space)
+    return space["X"]
+
+
+def settings_of(notebook):
+    if notebook == "copper_forecast.ipynb":
+        return dict(all_horizons=[1, 5, 22, 66], forecast_horizon=22, holdout_size=60,
+                    lags=[1, 5, 22])
+    f = load_config(ROOT / MONTHLY)["features"]
+    # The recording is 64 months and the regime fit needs 40 of them, so the
+    # notebook's holdout is shortened to fit.
+    return dict(f, holdout_size=4, primary_horizon=3)
+
+
+@pytest.mark.parametrize("notebook, freq, cut, holdout_rows", [
+    ("copper_forecast.ipynb", "B", "2019-07-01", 126),
+    ("copper_forecast_monthly.ipynb", "M", "2020-07-01", 16),
 ])
-def test_cutting_the_data_leaves_the_last_feature_row_unchanged(
-        sources, freq, template, cut, last_row):
+def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
+        sources, notebook, freq, cut, holdout_rows):
     pytest.importorskip("hmmlearn")
+    served = data_ingestion.fetch_yfinance
 
-    def row(end):
-        df = load(freq, end=end)
-        X = features(df, template)
-        detector = RegimeDetector(n_regimes=2).fit(X)
-        X = detector.add_regime_features(X)
-        return df.loc[last_row], known_only(X.loc[last_row])
+    def aluminium_stops_later(**kwargs):
+        frame = served(**kwargs)
+        frame.loc["2020-08-01":, "aluminium"] = np.nan
+        return frame
 
-    raw_cut, features_cut = row(cut)
-    raw_full, features_full = row("2021-01-01")
+    sources.setattr(data_ingestion, "fetch_yfinance", aluminium_stops_later)
+    settings = settings_of(notebook)
+    early = load(freq, end=cut, holdout_rows=holdout_rows)
+    # The same training cutoff, seen from a later run.
+    later = len(load(freq).loc[cut:])
+    full = load(freq, holdout_rows=holdout_rows + later)
 
-    assert features_cut["regime"] >= 0
+    row = notebook_inputs(notebook, early, settings).iloc[-1]
+    assert row["regime"] >= 0
+    assert "ect_aluminium" in early.columns or "aluminium" in early.columns
     # Whole rows: a column only one run has is a difference too.
-    pd.testing.assert_series_equal(raw_cut.sort_index(), raw_full.sort_index())
-    pd.testing.assert_series_equal(features_cut.sort_index(), features_full.sort_index())
+    pd.testing.assert_series_equal(
+        row.sort_index(), notebook_inputs(notebook, full, settings).loc[row.name].sort_index())
+
+
+def test_the_latest_row_is_given_only_inputs_that_still_arrive(sources, caplog):
+    served = data_ingestion.fetch_yfinance
+
+    def aluminium_stops(**kwargs):
+        frame = served(**kwargs)
+        frame.loc["2020-08-01":, "aluminium"] = np.nan
+        return frame
+
+    sources.setattr(data_ingestion, "fetch_yfinance", aluminium_stops)
+
+    assert "aluminium" not in load("B")
+    assert "aluminium" in load("B", holdout_rows=126)
+
+
+def test_a_holdout_does_not_choose_the_columns():
+    yahoo = YAHOO.dropna(subset=["copper_price"]).iloc[:600]
+    frame = yahoo[["copper_price", "gold"]].copy()
+    # Aluminium's recorded prices, present only on the final rows.
+    frame["aluminium"] = yahoo["aluminium"].where(frame.index >= frame.index[-150])
+    frame["target_ret_1d"] = np.log(frame["copper_price"]).diff().shift(-1)
+    frame["target_price_1d"] = frame["copper_price"].shift(-1)
+
+    X, _, _ = split_features_targets(
+        frame, horizon=1, min_col_coverage=0.2, coverage_holdout=150)
+
+    assert list(X.columns) == ["gold"]
 
 
 @pytest.mark.parametrize("freq, template, cut", [

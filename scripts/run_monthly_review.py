@@ -91,6 +91,8 @@ def main() -> None:
         alpha_vantage_api_key=_secret(cfg, "alpha_vantage", "ALPHA_VANTAGE_API_KEY") if USE_ALPHA_VANTAGE else None,
         eia_api_key=_secret(cfg, "eia", "EIA_API_KEY") if USE_EIA else None,
         include_cot=False,
+        holdout_rows=(int(cfg["cv"].get("holdout_months", 24))
+                      + max(cfg["features"]["horizons"])),
         include_lme_basis=src_cfg.get("lme_cash_3m_basis", False),
         lme_basis_csv=src_cfg.get("lme_basis_csv"),   # real cash/3M feed (D1) if provided
     )

@@ -4,9 +4,12 @@ tests/test_cot_data.py
 Copper positioning from the CFTC.
 
 Intent (the repair task): read contract 085692, not gold's 088691, use each
-Tuesday count only after its Friday release, and never replace a failed source
-with made-up series.  The rows in tests/data are the CFTC's own reports for
-085692, 2015-09 to 2020-12.
+Tuesday count only once it was public, and never replace a failed source with
+made-up series.  The rows in tests/data are the CFTC's own reports for 085692,
+2015-09 to 2020-12, with the ``:created_at`` its API gives them: it loaded this
+history in bulk on 13 September 2022.  The 2023 file (January to mid April)
+holds reports stamped as each was published, including those delayed that
+February and March.
 """
 
 from __future__ import annotations
@@ -16,10 +19,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.cot_data import align_cot_to_daily, parse_cot_rows, release_dates
+from src.cot_data import align_cot_to_daily, parse_cot_rows
 
-ROWS = json.loads(
-    (Path(__file__).resolve().parent / "data" / "cftc_085692_2015_2020.json").read_text())
+DATA = Path(__file__).resolve().parent / "data"
+ROWS = json.loads((DATA / "cftc_085692_2015_2020.json").read_text())
+ROWS_2023 = json.loads((DATA / "cftc_085692_2023.json").read_text())
 
 
 def test_net_positions_from_the_reports():
@@ -32,21 +36,25 @@ def test_net_positions_from_the_reports():
     assert cot.loc["2019-06-18", "spec_ratio"] == net / int(row["open_interest_all"])
 
 
-def test_a_count_is_used_from_the_business_day_after_its_friday_release():
-    aligned = align_cot_to_daily(parse_cot_rows(ROWS), pd.bdate_range("2019-06-24", "2019-07-12"))
+def test_a_report_is_used_only_after_its_recorded_publication():
+    aligned = align_cot_to_daily(parse_cot_rows(ROWS), pd.bdate_range("2022-09-12", "2022-09-16"))
     net = aligned["noncommercial_net"]
+    latest = int(ROWS[-1]["noncomm_positions_long_all"]) - int(ROWS[-1]["noncomm_positions_short_all"])
 
-    # The 25 June count is published on Friday 28 June.
-    assert net["2019-06-28"] == -24097
-    assert net["2019-07-01"] == -25033
-    # Independence Day moves the 2 July count's release to Monday 8 July.
-    assert net["2019-07-08"] == -25033
-    assert net["2019-07-09"] == -28391
+    # Nothing was published by Tuesday the 13th's settlement, whatever the
+    # reports' own dates say.
+    assert net[:"2022-09-13"].isna().all()
+    assert list(net["2022-09-14":]) == [latest] * 3
 
 
-def test_release_dates_are_fridays_or_the_monday_after_a_holiday_week():
-    released = release_dates(pd.DatetimeIndex(["2019-06-25", "2019-07-02"]))
-    assert list(released) == [pd.Timestamp("2019-06-28"), pd.Timestamp("2019-07-08")]
+def test_a_delayed_report_waits_for_its_publication():
+    net = align_cot_to_daily(
+        parse_cot_rows(ROWS_2023), pd.bdate_range("2023-01-30", "2023-03-03"))["noncommercial_net"]
+
+    # The 31 January count was published on Friday 24 February, not 3 February.
+    assert net["2023-02-06"] == 20902  # still the 24 January count
+    assert net["2023-02-24"] == 20902
+    assert net["2023-02-27"] == 18435
 
 
 def test_a_report_with_no_open_interest_is_rejected():

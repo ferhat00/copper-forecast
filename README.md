@@ -37,7 +37,7 @@ pip install -r requirements.txt
 
 ### Core dependencies
 
-The following are always required: `numpy`, `pandas`, `scipy`, `scikit-learn`, `statsmodels`, `yfinance`, `plotly`, `optuna`.
+The following are always required: `numpy`, `pandas`, `scipy`, `scikit-learn`, `statsmodels`, `yfinance`, `pandas_market_calendars`, `plotly`, `optuna`.
 
 ### Optional dependencies
 
@@ -182,28 +182,31 @@ Some tests skip if optional dependencies like xgboost, lightgbm, prophet, or hmm
 | Source | Series | Key |
 |---|---|---|
 | [yfinance](https://github.com/ranaroussi/yfinance) | HG=F (`copper_price`), GC=F (`gold`), ALI=F (`aluminium`), CL=F (`oil_wti`), DX-Y.NYB (`dxy`), USDCNY=X (`usd_cny`), ^GSPC (`sp500`), ^VIX (`vix`) | Free |
-| [FRED](https://fred.stlouisfed.org/) | INDPRO (`indpro`), DFII10 (`real_yield_10y`), T10YIE (`inflation_be_10y`) | Free (API key) |
-| [CFTC COT](https://publicreporting.cftc.gov/) | Copper (contract 085692) commercial and non-commercial net positioning, open interest, speculative ratio; daily rows only; raw data, not a model feature | Free (no key) |
+| [FRED](https://fred.stlouisfed.org/) | INDPRO year-over-year growth (`indpro_yoy`), DFII10 (`real_yield_10y`), T10YIE (`inflation_be_10y`) | Free (API key) |
+| [CFTC COT](https://publicreporting.cftc.gov/) | Copper (contract 085692) commercial and non-commercial net positioning, open interest, speculative ratio; daily rows from September 2022; raw data, not a model feature | Free (no key) |
 
 The other inputs (EIA, Alpha Vantage, inventories, Chile exports, futures basis) and the
 publication lag of each are listed at the top of `src/data_ingestion.py`.
 
 `load_data` logs each input's row count and last date. It leaves out, with a warning, an
 input that is empty, has ended or is too short, and stops if the copper price lacks the
-last completed session or there are too few rows.
+last completed session or there are too few rows. Sessions come from the CME calendar in
+`pandas_market_calendars`.
+
+`load_data` judges which inputs to keep at its last row. To fit and compare models, pass
+`holdout_rows` (the holdout plus the longest horizon, as the notebooks do): the choice is
+then made at the last training row, so later data cannot add or drop a column. An input
+that stops after that cutoff leaves blanks on later rows.
 
 What "known on the row's date" covers, and where it does not:
 
-- Which columns appear is judged as of the run's last row, so a later run can drop or add
-  a column, and with it change which rows are complete.
-- `indpro` is read from ALFRED vintages, but it is a chained index: the first vintage
-  fetched, then the change each later vintage reports for its newest month. Neither its
-  level nor its year-over-year change is the published figure.
+- `indpro_yoy` compares the newest month with the same month a year earlier, both from one
+  ALFRED vintage, on the business day after that vintage was released.
 - DFII10 and T10YIE, and the optional EIA, Alpha Vantage, inventory and Chile inputs, are
   the provider's current values, placed an assumed number of business days later.
-- CFTC reports are assumed public on Friday (a day later in a holiday week), except
-  announced delays listed by hand in `src/cot_data.py`. Some of those dates are inferred
-  from the announced catch-up schedule, and a delay not listed is treated as on time.
+- A CFTC report is used from the business day after the publication time the CFTC's API
+  records for it. The API loaded its older reports in bulk on 13 September 2022, so rows
+  before then carry no positioning.
 
 ---
 
