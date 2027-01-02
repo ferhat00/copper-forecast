@@ -508,8 +508,8 @@ def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
 def split_settings(notebook):
     """Each notebook's settings, with windows that fit the recording."""
     if notebook == "copper_forecast.ipynb":
-        return dict(settings_of(notebook), forecast_horizon=5, ci_alpha=0.8)
-    return dict(settings_of(notebook), horizons=[1, 3], ci_alpha=0.8,
+        return dict(settings_of(notebook), forecast_horizon=5, ci_alpha=0.5)
+    return dict(settings_of(notebook), horizons=[1, 3], ci_alpha=0.5,
                 xgb_device="cpu", xgb_tree_method="hist", lgb_device="cpu")
 
 
@@ -539,6 +539,15 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     dated = df_raw["copper_price"].loc[space["X_hold"].index]
     np.testing.assert_allclose(
         ranges["median"], dated * np.exp(space["q_preds_ret"]["median"].values))
+
+    run_cells(notebook, space, "actual_hold = price_hold")
+    ahead = settings["forecast_horizon" if freq == "B" else "primary_horizon"]
+    low, high = (dated * np.exp(space["q_preds_ret"][q].values) for q in ("lower", "upper"))
+    at_horizon = df_raw["copper_price"].shift(-ahead).loc[dated.index]
+    covered = ((at_horizon >= low) & (at_horizon <= high)).mean()
+    # The recording separates the two: scoring the starting price gives another share.
+    assert covered != ((dated >= low) & (dated <= high)).mean()
+    assert space["inside"] == pytest.approx(covered)
 
     space.update(USE_PRUNED=False, kept_cols=None,
                  X_dev_pruned=space["X_dev"], X_pruned_full=space["X"])
