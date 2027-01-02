@@ -26,10 +26,14 @@ commercial_net etc. CFTC contract 085692 (daily)  copper positioning
 Alpha Vantage, EIA, exchange inventory, Chile export and futures-basis columns
 are loaded only when asked for.
 
-Every series is placed on the date it could first be known.  Whether an input is
-used is judged as of the run's last row: one that is empty, has ended, or covers
+Each series is placed on the date it is taken to be known.  Only INDPRO is read
+as it stood then (ALFRED vintages), as a chained index whose level and
+year-over-year change differ from the published figures.  Other revised series
+hold the provider's current values at an assumed publication lag, and CFTC
+release dates are assumed or hand-listed (:mod:`src.cot_data`).  Whether an input
+is used is judged as of the run's last row: one that is empty, has ended, or covers
 too little of the rows is left out with a warning.  That choice can differ
-between two run dates; the values on a given row do not.  A source that fails
+between two run dates, and with it which rows are complete.  A source that fails
 contributes nothing (never a made-up series), and ``load_data`` stops when the
 copper price is missing, lacks the last completed session or is too short.
 
@@ -984,7 +988,7 @@ def load_data(
     monthly_agg_overrides: Optional[dict[str, str]] = None,
     min_rows: Optional[int] = None,
 ) -> pd.DataFrame:
-    """Fetch the inputs and return them as known on each row's date.
+    """Fetch the inputs and place each on the rows where it is taken to be known.
 
     Parameters
     ----------
@@ -992,7 +996,9 @@ def load_data(
         First row (ISO date).
     end:
         Data are taken from before this date.  Defaults to now; a session still
-        trading is not a row.
+        trading is not a row.  Without it the Yahoo request stops before the
+        computer's date, so on the evening of a session (from 18:00 New York
+        time) the load raises; pass tomorrow's date.
     fred_api_key, alpha_vantage_api_key, eia_api_key:
         Keys for those sources; each is skipped without one (FRED also reads
         ``FRED_API_KEY``).

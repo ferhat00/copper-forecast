@@ -189,10 +189,24 @@ The other inputs (EIA, Alpha Vantage, inventories, Chile exports, futures basis)
 publication lag of each are listed at the top of `src/data_ingestion.py`.
 
 `load_data` logs each input's row count and last date. It leaves out, with a warning, an
-input that is empty, has ended or is too short, and stops if the copper price lacks the last completed session or
-there are too few rows. Each row holds only values published by its date. FRED figures
-industrial production comes from the ALFRED vintage that existed on each row's date, and
-CFTC reports published late are used from when they appeared.
+input that is empty, has ended or is too short, and stops if the copper price lacks the
+last completed session or there are too few rows. With no `end` date the Yahoo download
+stops before the computer's current date, so a run in the evening after a session (from
+18:00 New York time, while the date is still that day) stops with that error; pass
+tomorrow as `end`.
+
+What "known on the row's date" covers, and where it does not:
+
+- Which columns appear is judged as of the run's last row, so a later run can drop or add
+  a column, and with it change which rows are complete.
+- `indpro` is read from ALFRED vintages, but it is a chained index: the first vintage
+  fetched, then the change each later vintage reports for its newest month. Neither its
+  level nor its year-over-year change is the published figure.
+- DFII10 and T10YIE, and the optional EIA, Alpha Vantage, inventory and Chile inputs, are
+  the provider's current values, placed an assumed number of business days later.
+- CFTC reports are assumed public on Friday (a day later in a holiday week), except
+  announced delays listed by hand in `src/cot_data.py`. Some of those dates are inferred
+  from the announced catch-up schedule, and a delay not listed is treated as on time.
 
 ---
 

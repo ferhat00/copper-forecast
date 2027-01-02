@@ -126,7 +126,7 @@ LATE_RELEASES = _late_releases()
 
 
 def release_dates(report_dates: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """The day each report became public.
+    """The day each report is taken to have become public.
 
     Friday, or a day later in a holiday week, except the reports the CFTC
     announced as late (``LATE_RELEASES``).  A future delay is not known until it
