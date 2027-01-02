@@ -44,7 +44,9 @@ from src.cointegration import add_cointegration_features  # noqa: E402
 from src.evaluation import (  # noqa: E402
     compare_models, subperiod_metrics, select_best_model,
 )
-from src.feature_engineering import build_features, split_features_targets  # noqa: E402
+from src.feature_engineering import (  # noqa: E402
+    build_features, comparison_rows, split_features_targets,
+)
 from src.data_ingestion import load_data  # noqa: E402
 from src.model_lineup import build_model_lineup, build_density_layer  # noqa: E402
 from src.altdata import attach_altdata_features  # noqa: E402
@@ -99,8 +101,8 @@ def main() -> None:
     )
     train_cutoff = df_raw.attrs["training_cutoff"]
 
-    # Phase-4 alt-data: attach GPR/EPU, news sentiment, and a real LME basis when
-    # the corresponding config flags are on (all off by default => no-op offline).
+    # Alternative data: GPR/EPU and news sentiment when their config flags are on
+    # (all off by default => no-op offline).
     df_raw = attach_altdata_features(
         df_raw, cfg, start=START, fred_api_key=_secret(cfg, "fred", "FRED_API_KEY"))
 
@@ -140,7 +142,18 @@ def main() -> None:
                           if c.startswith("target_") or c == "copper_price"]]
 
     X, y_ret, _ = split_features_targets(
-        feats, horizon=PRIMARY_HORIZON, horizon_unit="m")
+        feats, horizon=PRIMARY_HORIZON, horizon_unit="m", coverage_until=train_cutoff)
+    holdout = int(cv_cfg.get("holdout_months", 24))
+    rows = comparison_rows(X.index, train_cutoff, holdout)
+    X, y_ret = X[rows], y_ret[rows]
+    n_train = int((X.index <= train_cutoff).sum())
+    n_test = len(X) - n_train
+    if n_test < 2:
+        print(f"Comparison unavailable: no usable rows after the training cutoff "
+              f"{train_cutoff:%Y-%m}")
+        return
+    print(f"Scored out of sample: {n_test} months, "
+          f"{X.index[n_train]:%Y-%m} -> {X.index[-1]:%Y-%m}")
     print(f"Design matrix: {X.shape[0]} monthly rows x {X.shape[1]} features "
           f"({X.index.min():%Y-%m} -> {X.index.max():%Y-%m})")
     ect_in_X = [c for c in X.columns if c.startswith("ect_")]
@@ -153,7 +166,7 @@ def main() -> None:
 
     summary, cv_results = compare_models(
         models, X, y_ret,
-        initial_train_size=cv_cfg["initial_train_size"],
+        initial_train_size=n_train,
         step_size=cv_cfg["step_size"],
         horizon=PRIMARY_HORIZON,
         rolling_window=cv_cfg.get("rolling_window"),
@@ -226,11 +239,10 @@ def main() -> None:
         conformal_alpha=0.80,
     )
     if density:
-        holdout = int(cv_cfg.get("holdout_months", 24))
-        split = len(X) - holdout
+        split = n_train
         purge = max(PRIMARY_HORIZON - 1, 0)
         print(f"\nDensity layer — 80% interval calibration on the last "
-              f"{holdout}m (coverage target 0.80):")
+              f"{n_test}m (coverage target 0.80):")
         for label, dmodel in density.items():
             try:
                 dmodel.fit(X.iloc[:split - purge], y_ret.iloc[:split - purge])

@@ -8,7 +8,6 @@ empty frame) when its network/API/file is unavailable, matching the rest of the
 data layer — so toggling a feature on never breaks an offline run.
 
 Sources (config_monthly.yaml flags in brackets):
-        The one credible *level* beater (Cortazar et al. 2024).
   * GPR + EPU                [features.add_gpr_epu]       -> gpr, epu
         geopolitical-risk (Caldara-Iacoviello) + economic-policy-uncertainty;
         copper long-run *volatility* drivers (Jia et al. 2023).  EPU via FRED;

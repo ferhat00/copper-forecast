@@ -200,6 +200,11 @@ that stops after that cutoff leaves blanks on later rows, with a warning. The fr
 the cutoff as `df.attrs["training_cutoff"]`. For a forecast from the latest date, also pass
 `return_live=True` and build the second frame's rows with `live_inputs`.
 
+The notebooks and `scripts/run_monthly_review.py` train on rows up to the cutoff and score
+the last holdout-sized window after it; the rows between let training outcomes mature. When
+no usable row is left after the cutoff, a notebook prints a forecast from the latest date,
+marked as not compared out of sample, and stops.
+
 The futures basis comes from `lme_basis_csv`. Without a usable file it is left out unless
 `lme_basis_try_comex` asks for the COMEX curve.
 

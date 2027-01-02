@@ -47,7 +47,7 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from .cointegration import add_cointegration_features
+from .cointegration import DEFAULT_PAIRS, add_cointegration_features
 
 logger = logging.getLogger(__name__)
 
@@ -557,8 +557,8 @@ def split_features_targets(
         to the shortest survivor.
 
     coverage_until:
-        Last date counted by that measure (the training cutoff), so later rows
-        do not choose the columns.
+        The training cutoff.  Only rows up to it decide which columns are empty
+        or cover too little, so later rows do not choose the columns.
 
     Returns
     -------
@@ -592,15 +592,16 @@ def split_features_targets(
     if drop_nan:
         # Drop columns that are entirely NaN (e.g. a failed API fetch) so they
         # don't cause every row to be eliminated by the row-wise all() check.
-        X = X.dropna(axis=1, how="all")
+        X = X.loc[:, X.loc[:coverage_until].notna().any()]
 
         target_ok = y_ret.notna() & y_price.notna()
 
         # Coverage guard: drop short-history columns before the row-wise all()
         # so one late-starting series can't collapse the long-history core.
         if min_col_coverage > 0.0 and target_ok.any():
-            seen = X.loc[target_ok]
-            coverage = seen.loc[:coverage_until].notna().mean()
+            # Which targets exist depends on prices after the cutoff.
+            seen = X.loc[target_ok] if coverage_until is None else X.loc[:coverage_until]
+            coverage = seen.notna().mean()
             keep = coverage[coverage >= min_col_coverage].index
             dropped = [c for c in X.columns if c not in keep]
             if dropped:
@@ -633,7 +634,9 @@ def live_inputs(
     a forecast's features and price come from one row.  Raises when the last row
     lacks one of them.
     """
-    df_aug, _ = add_cointegration_features(df_live)
+    columns = list(columns)
+    pairs = [p for p in DEFAULT_PAIRS if any(c.startswith(f"ect_{p[1]}") for c in columns)]
+    df_aug, _ = add_cointegration_features(df_live, pairs=pairs, diagnose=False)
     feats = build_features(df_aug, **build_kwargs)
     carry = [c for c in df_aug.columns
              if (c.startswith("ect_") or c == "copper_basis_pct") and c not in feats.columns]
@@ -649,3 +652,39 @@ def live_inputs(
             f"live forecast: {feats.index[-1]:%Y-%m-%d} has no value for {', '.join(blank)}")
     keep = use + [c for c in feats.columns if c.startswith("target_") or c == "copper_price"]
     return feats[list(dict.fromkeys(keep))]
+
+
+def comparison_rows(index: pd.DatetimeIndex, cutoff: pd.Timestamp, holdout_size: int) -> np.ndarray:
+    """Rows a model comparison uses: training up to ``cutoff``, then the last
+    ``holdout_size`` rows after it.
+
+    The rows left out between the two are where training outcomes mature.
+    """
+    after = np.flatnonzero(index > cutoff)
+    keep = np.array(index <= cutoff)
+    keep[after[max(len(after) - holdout_size, 0):]] = True
+    return keep
+
+
+def live_only_forecast(
+    df_live: pd.DataFrame,
+    X_dev: pd.DataFrame,
+    y_dev: pd.Series,
+    regime_detector=None,
+    **build_kwargs,
+) -> str:
+    """The latest-date forecast for a run whose comparison has no test rows."""
+    from .models import EnsembleModel, LGBMModel, XGBoostModel
+
+    live = live_inputs(df_live, X_dev.columns, regime_detector=regime_detector, **build_kwargs)
+    columns = [c for c in X_dev.columns if c in live.columns]
+    model = EnsembleModel([XGBoostModel(), LGBMModel()])
+    model.fit(X_dev[columns], y_dev)
+    predicted = float(model.predict(live[columns].iloc[-1:])[0])
+    price = float(live["copper_price"].iloc[-1])
+    line = (f"Forecast from {live.index[-1]:%Y-%m-%d}, not compared out of sample: "
+            f"price {price:,.0f}, {y_dev.name} {predicted:+.4f}")
+    # Only a plain log return converts to a price; a volatility-scaled one does not.
+    if str(y_dev.name).startswith("target_ret_"):
+        line += f", implied price {price * np.exp(predicted):,.0f}"
+    return line

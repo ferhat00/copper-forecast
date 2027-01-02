@@ -119,6 +119,7 @@ def add_cointegration_features(
     pairs: Optional[list[tuple[str, str]]] = None,
     significance: float = 0.05,
     window: Optional[int] = None,
+    diagnose: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, dict]]:
     """Add an ECT feature against each asset present, and test each pair.
 
@@ -136,6 +137,8 @@ def add_cointegration_features(
         p-value threshold for cointegration.
     window:
         Minimum window for the ECT.  Default: 36 on monthly rows, 252 on daily.
+    diagnose:
+        Run the Engle-Granger test on each pair.  Without it ``results`` is empty.
 
     Returns
     -------
@@ -158,18 +161,19 @@ def add_cointegration_features(
             logger.info("Cointegration: column '%s' not in DataFrame, skipping", col)
             continue
 
-        is_coint, p_val, beta = test_cointegration(
-            df["copper_price"], df[col], significance=significance,
-        )
-        results[label] = {
-            "column": col,
-            "is_cointegrated": is_coint,
-            "p_value": p_val,
-            "beta": beta,
-        }
+        if diagnose:
+            is_coint, p_val, beta = test_cointegration(
+                df["copper_price"], df[col], significance=significance,
+            )
+            results[label] = {
+                "column": col,
+                "is_cointegrated": is_coint,
+                "p_value": p_val,
+                "beta": beta,
+            }
+            logger.info("Cointegration: ect_%s p=%.4f", label, p_val)
 
         ect_cols[f"ect_{label}"] = compute_ect(df["copper_price"], df[col], window=window)
-        logger.info("Cointegration: added ect_%s (p=%.4f)", label, p_val)
 
     if ect_cols:
         ect_df = pd.DataFrame(ect_cols, index=df.index)

@@ -1091,6 +1091,8 @@ def load_data(
     if not 0 <= holdout_rows < len(rows):
         raise ValueError(f"load_data: holdout_rows must be below the {len(rows)} rows")
     cutoff = rows[-1 - holdout_rows]
+    # The row a forecast starts from; in monthly mode the running month is not one.
+    latest = rows[-1]
     live = dict(columns)
 
     for col, raw, on_market_days in inputs:
@@ -1107,11 +1109,11 @@ def load_data(
             logger.warning("load_data: leaving out %s (%s)", col, problem)
         else:
             columns[col] = values
-            if pd.isna(values.iloc[-1]):
+            if pd.isna(values.loc[latest]):
                 logger.warning(
                     "load_data: %s: kept at the training cutoff but blank on the latest row "
                     "(last observation %s)", col, f"{observations.index[-1]:%Y-%m-%d}")
-        if return_live and not _input_problem(released, values):
+        if return_live and not _input_problem(released.loc[:latest], values.loc[:latest]):
             live[col] = values
 
     if include_cot and freq == "B":

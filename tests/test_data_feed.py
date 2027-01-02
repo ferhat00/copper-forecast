@@ -28,13 +28,15 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 
 from src import cot_data, data_ingestion
 from src.altdata import attach_altdata_features
 from src.cointegration import add_cointegration_features
 from src.config import load_config
-from src.feature_engineering import build_features, live_inputs, split_features_targets
-from src.regime_detection import RegimeDetector
+from src.feature_engineering import (build_features, comparison_rows, live_inputs,
+                                     live_only_forecast, split_features_targets)
+from src.regime_detection import RegimeDetector, default_regime_features
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(__file__).resolve().parent / "data"
@@ -118,6 +120,8 @@ def known_only(row):
 
 
 MONTHLY = "config_monthly.example.yaml"
+# Monthly rows held back so that 39 rows up to the cutoff can feed the regime fit.
+REGIME_SHORT = 14
 WEEKLY = "config_weekly.example.yaml"
 
 
@@ -414,22 +418,46 @@ def test_rows_older_than_the_cftcs_publication_carry_no_positioning(sources, cap
     assert "leaving out positioning (no observations)" in caplog.text
 
 
-def notebook_inputs(notebook, df_raw, settings):
-    """Run a notebook's own feature cells and return the matrix its models get."""
+def run_cells(notebook, space, *starts):
+    """Run the notebook's own cells holding each of these lines, in one namespace."""
     cells = json.loads((ROOT / notebook).read_text(encoding="utf-8"))["cells"]
     code = ["".join(c["source"]) for c in cells if c["cell_type"] == "code"]
-    wanted = ("df_aug, coint_results = add_cointegration_features(",
-              "regime_detector = RegimeDetector(", "feats = build_features(",
-              "X, y_ret, y_price = split_features_targets(")
+    for start in starts:
+        exec(next(cell for cell in code if start in cell), space)
+    return space
+
+
+def feature_cells(notebook, df_raw, settings, **names):
     space = {"CFG": settings, "df_raw": df_raw, "np": np, "pd": pd,
              "TRAIN_CUTOFF": df_raw.attrs["training_cutoff"],
              "add_cointegration_features": add_cointegration_features,
              "build_features": build_features, "RegimeDetector": RegimeDetector,
              "split_features_targets": split_features_targets,
-             "plot_regime_overlay": lambda *_: SimpleNamespace(show=lambda: None)}
-    for start in wanted:
-        exec(next(cell for cell in code if start in cell), space)
-    return space["X"]
+             "plot_regime_overlay": lambda *_: SimpleNamespace(show=lambda: None), **names}
+    return run_cells(notebook, space, "df_aug, coint_results = add_cointegration_features(",
+                     "regime_detector = RegimeDetector(", "feats = build_features(",
+                     "X, y_ret, y_price = split_features_targets(")
+
+
+def notebook_inputs(notebook, df_raw, settings):
+    """The matrix a notebook's own feature cells give its models."""
+    return feature_cells(notebook, df_raw, settings)["X"]
+
+
+def model_names():
+    """What the notebooks' split and forecast cells import."""
+    from src.models import (EnsembleModel, LGBMModel, LinearModel, NaiveModel,
+                            QuantileForecaster, XGBoostModel)
+    from src.scenario_analysis import ScenarioEngine
+    return dict(NaiveModel=NaiveModel, LinearModel=LinearModel, XGBoostModel=XGBoostModel,
+                LGBMModel=LGBMModel, EnsembleModel=EnsembleModel,
+                QuantileForecaster=QuantileForecaster, ScenarioEngine=ScenarioEngine,
+                HAS_PROPHET=False, comparison_rows=comparison_rows,
+                live_inputs=live_inputs, live_only_forecast=live_only_forecast)
+
+
+SPLIT = "used = comparison_rows("
+LIVE = "live = live_inputs("
 
 
 def settings_of(notebook):
@@ -473,6 +501,137 @@ def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
     # Whole rows: a column only one run has is a difference too.
     pd.testing.assert_series_equal(
         row.sort_index(), notebook_inputs(notebook, full, settings).loc[row.name].sort_index())
+
+
+def split_settings(notebook):
+    """Each notebook's settings, with windows that fit the recording."""
+    if notebook == "copper_forecast.ipynb":
+        return dict(settings_of(notebook), forecast_horizon=5)
+    return dict(settings_of(notebook), horizons=[1, 3], ci_alpha=0.8,
+                xgb_device="cpu", xgb_tree_method="hist", lgb_device="cpu")
+
+
+@pytest.mark.parametrize("notebook, freq, holdout_rows", [
+    ("copper_forecast.ipynb", "B", 126),
+    ("copper_forecast_monthly.ipynb", "M", 7),
+])
+def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
+        sources, notebook, freq, holdout_rows):
+    pytest.importorskip("hmmlearn")
+    settings = split_settings(notebook)
+    df_raw, df_live = load(freq, holdout_rows=holdout_rows, return_live=True)
+    cutoff = df_raw.attrs["training_cutoff"]
+
+    space = feature_cells(notebook, df_raw, settings, df_live=df_live, **model_names())
+    labelled = space["X"]
+    run_cells(notebook, space, SPLIT)
+
+    assert space["X_dev"].index.equals(labelled.index[labelled.index <= cutoff])
+    # The configured test window, not every row since the cutoff.
+    assert space["X_hold"].index.equals(labelled.index[-settings["holdout_size"]:])
+    assert space["X_hold"].index[0] > cutoff
+
+    space.update(USE_PRUNED=False, kept_cols=None,
+                 X_dev_pruned=space["X_dev"], X_pruned_full=space["X"])
+    run_cells(notebook, space, LIVE)
+
+    assert space["live"].index[-1] == pd.Timestamp("2020-12-31")
+    assert space["live"]["copper_price"].iloc[-1] == df_live["copper_price"].iloc[-1]
+
+
+def test_an_input_gone_before_the_holdout_still_leaves_a_live_forecast(sources, capsys):
+    pytest.importorskip("hmmlearn")
+    notebook = "copper_forecast_monthly.ipynb"
+    settings = split_settings(notebook)
+    aluminium_stops(sources, "2020-06-01")
+    df_raw, df_live = load("M", holdout_rows=7, return_live=True)
+    space = feature_cells(notebook, df_raw, settings, df_live=df_live, **model_names())
+
+    with pytest.raises(RuntimeError, match="Comparison unavailable: 0 usable rows"):
+        run_cells(notebook, space, SPLIT)
+
+    assert "Forecast from 2020-12-31, not compared out of sample" in capsys.readouterr().out
+
+
+def test_the_regime_is_fitted_only_on_rows_up_to_the_cutoff(sources):
+    pytest.importorskip("hmmlearn")
+    notebook = "copper_forecast_monthly.ipynb"
+    df_raw = load("M", holdout_rows=REGIME_SHORT)
+    space = feature_cells(notebook, df_raw, settings_of(notebook))
+    feats = space["feats_prelim"]
+    wanted = default_regime_features(feats.columns)
+    # Two states need 40 rows: one short up to the cutoff, plenty after it.
+    assert len(feats[wanted].loc[:df_raw.attrs["training_cutoff"]].dropna()) == 39
+
+    assert space["regime_labels"] is None
+
+
+def test_a_monthly_forecast_ignores_the_month_still_running(sources):
+    served = data_ingestion.fetch_yfinance
+
+    def gold_stops(**kwargs):
+        frame = served(**kwargs)
+        frame.loc["2020-12-01":, "gold"] = np.nan
+        return frame
+
+    sources.setattr(data_ingestion, "fetch_yfinance", gold_stops)
+
+    _, live = load("M", end="2020-12-30", holdout_rows=12, return_live=True)
+
+    assert live.index[-1] == pd.Timestamp("2020-11-30")
+    assert live["gold"].iloc[-1] == YAHOO.loc["2020-11-30", "gold"]
+
+
+def test_a_column_first_filled_after_the_cutoff_does_not_remove_training_rows():
+    # Recorded prices; the second column starts after the cutoff.
+    prices = YAHOO.loc["2019-01-01":"2019-12-31", "copper_price"].dropna()
+    feats = pd.DataFrame({
+        "copper_price": prices,
+        "level": np.log(prices),
+        "late": np.log(prices).where(prices.index > "2019-10-01"),
+        "target_ret_5d": np.log(prices.shift(-5) / prices),
+        "target_price_5d": prices.shift(-5),
+    })
+
+    X, _, _ = split_features_targets(
+        feats, horizon=5, coverage_until=pd.Timestamp("2019-09-30"))
+
+    assert list(X.columns) == ["level"]
+    assert X.index[0] == prices.index[0]
+
+
+def test_the_monthly_review_compares_on_rows_after_the_cutoff(sources, tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "monthly_review", ROOT / "scripts" / "run_monthly_review.py")
+    review = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(review)
+    config = yaml.safe_load((ROOT / MONTHLY).read_text(encoding="utf-8"))
+    # A holdout and horizons short enough for the recording.
+    config["cv"]["holdout_months"] = 4
+    config["features"]["horizons"] = [1, 3]
+    (tmp_path / "config_monthly.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    sources.setattr(review, "REPO", str(tmp_path))
+    sources.setenv("FRED_API_KEY", "0" * 32)
+    served, given = review.load_data, {}
+
+    def recorded(**kwargs):
+        frame = served(**dict(kwargs, end="2021-01-01"))
+        given["cutoff"] = frame.attrs["training_cutoff"]
+        return frame
+
+    def stop_at_the_comparison(models, X, y, **kwargs):
+        given.update(kwargs, X=X)
+        raise StopIteration
+
+    sources.setattr(review, "load_data", recorded)
+    sources.setattr(review, "compare_models", stop_at_the_comparison)
+
+    with pytest.raises(StopIteration):
+        review.main()
+
+    X, trained = given["X"], given["initial_train_size"]
+    assert X.index[trained - 1] <= given["cutoff"] < X.index[trained]
+    assert len(X) - trained == 4
 
 
 def aluminium_stops(sources, after):
