@@ -87,7 +87,7 @@ Run all cells top-to-bottom. The notebook is self-contained and will:
 4. Engineer 120+ features (price, cross-asset, macro, calendar, COT, structural)
 5. Auto-prune low-importance features via SHAP
 6. Train and tune the models (set `optuna_trials=0` to skip tuning)
-7. Run walk-forward CV and out-of-sample backtest, and select a model only if it beats naive
+7. Run walk-forward CV, select a model only if it beats naive there, and report it on the holdout
 8. Produce the selected model's forecast with an 80% CI
 9. Generate SHAP explainability plots
 10. Run scenario analysis with 7 built-in + custom scenarios
@@ -236,6 +236,11 @@ Some tests skip if optional dependencies like xgboost, lightgbm, prophet, or hmm
 one-sided test (Diebold-Mariano or Clark-West) says it beats naive. Otherwise
 the forecast is naive: the price stays where it is. Selecting naive is a normal
 result for copper prices.
+
+The notebooks choose from the walk-forward table, which covers the data before
+the holdout. The holdout takes no part in the choice and only reports how the
+picked model did there, so that figure can be negative. A model with no
+walk-forward score, such as the stacking ensemble, is never picked.
 
 Every model is also scored scaled toward naive (`Scaled(...)`), with a factor
 from 0 to 1 learned only from forecasts whose outcome was already known.
