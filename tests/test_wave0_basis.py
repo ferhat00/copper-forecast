@@ -44,7 +44,7 @@ class TestFetchLmeCash3m:
         df = fetch_lme_cash_3m(start="2020-01-01", end="2020-06-30", try_comex=False)
         assert df.empty
 
-    def test_failed_curve_download_gives_nothing(self, monkeypatch):
+    def test_failed_curve_download_gives_nothing(self, monkeypatch, caplog):
         for name in ("NO_PROXY", "no_proxy"):
             monkeypatch.delenv(name, raising=False)
         # Nothing listens here, so the Yahoo download fails for real.
@@ -52,6 +52,8 @@ class TestFetchLmeCash3m:
             monkeypatch.setenv(name, "http://127.0.0.1:9")
         df = fetch_lme_cash_3m(start="2021-01-01", end="2021-03-31")
         assert df.empty
+        # The download was tried and failed, not skipped.
+        assert "COMEX copper basis unavailable" in caplog.text
 
     def test_real_csv_drop_in(self, tmp_path):
         idx = pd.date_range("2022-01-03", periods=5, freq="B")
@@ -66,6 +68,14 @@ class TestFetchLmeCash3m:
         # spread = 3M - cash; first row 9090 - 9000 = 90
         assert df["copper_cash_3m_spread"].iloc[0] == pytest.approx(90.0)
         assert df["copper_basis_pct"].iloc[0] == pytest.approx(90.0 / 9000.0)
+
+    def test_rows_without_a_positive_price_are_dropped(self, tmp_path):
+        csv = tmp_path / "zero.csv"
+        pd.DataFrame({"cash": [9000.0, 0.0], "three_month": [9090.0, 9100.0]},
+                     index=pd.date_range("2022-01-03", periods=2)).to_csv(csv)
+        df = fetch_lme_cash_3m(start="2022-01-01", end="2022-02-28",
+                               csv_path=str(csv), try_comex=False)
+        assert list(df["copper_basis_pct"]) == [pytest.approx(0.01)]
 
     def test_bad_csv_gives_nothing(self, tmp_path):
         csv = tmp_path / "bad.csv"

@@ -104,7 +104,8 @@ class RegimeRouter(BaseForecaster):
         )
 
         # Per-regime models
-        regime_labels = X[self.regime_col].dropna()
+        # A negative label means unknown: such rows get the global model only.
+        regime_labels = X.loc[X[self.regime_col] >= 0, self.regime_col]
         unique_regimes = sorted(regime_labels.unique().astype(int))
         self._known_regimes = set(unique_regimes)
 
@@ -288,7 +289,7 @@ class RegimeWeightedEnsemble(BaseForecaster):
         self._global_weights = self._weights_from_errors(err_df.mean())
         self._regime_weights = {}
         for r, grp in err_df.groupby(reg):
-            if len(grp) >= self.min_regime_samples:
+            if r >= 0 and len(grp) >= self.min_regime_samples:
                 self._regime_weights[int(r)] = self._weights_from_errors(grp.mean())
         logger.info("RegimeWeighted: regime-specific weights for %s (else global)",
                     sorted(self._regime_weights))

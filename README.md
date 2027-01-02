@@ -4,7 +4,7 @@
 
 A modular, production-quality pipeline for forecasting Comex copper prices using an ensemble
 of econometric and machine-learning models, fed by a rich feature set covering supply/demand
-fundamentals, macro/financial overlays, COT positioning, cointegration signals, regime
+fundamentals, macro/financial overlays, cointegration signals, regime
 detection, and technical indicators.
 
 ---
@@ -14,7 +14,7 @@ detection, and technical indicators.
 | Capability | Details |
 |---|---|
 | **Data ingestion** | yfinance + FRED + CFTC COT (public API, no key) — daily or monthly rows from 2010 |
-| **Feature engineering** | 120+ features: price-derived, cross-asset, macro, calendar (quarter-end, US holidays, options expiry), COT positioning, cointegration ECTs, HMM regime dummies |
+| **Feature engineering** | 120+ features: price-derived, cross-asset, macro, calendar (quarter-end, US holidays, options expiry), cointegration ECTs, HMM regime dummies |
 | **Models** | Naive · Ridge · XGBoost · LightGBM · ARIMAX (notebooks) · Prophet · Residual boost (linear + LightGBM) · Weighted Ensemble · Stacking Ensemble (meta-learner) |
 | **Tuning** | Optuna walk-forward hyperparameter search |
 | **Validation** | Expanding-window CV + out-of-sample backtest, scored against naive |
@@ -82,7 +82,7 @@ Run all cells top-to-bottom. The notebook is self-contained and will:
 1. Download data from yfinance, FRED, and the CFTC (2010-present)
 2. Run cointegration tests and compute error-correction terms
 3. Detect market regimes with a 3-state HMM
-4. Engineer 120+ features (price, cross-asset, macro, calendar, COT, structural)
+4. Engineer 120+ features (price, cross-asset, macro, calendar, structural)
 5. Auto-prune low-importance features via SHAP
 6. Train and tune the models (set `optuna_trials=0` to skip tuning)
 7. Run walk-forward CV, select a model only if it beats naive there, and report it on the holdout
@@ -101,7 +101,7 @@ from src.models import NaiveModel, LinearModel, XGBoostModel, LGBMModel, Quantil
 from src.models_scaled import with_scaled, recentre_interval
 from src.evaluation import compare_models, select_best_model
 
-# Load data (2010-present, with COT positioning)
+# Load data (2010-present; COT positioning is in the raw data)
 df = load_data(start="2010-01-01", include_cot=True)
 
 # Add cointegration ECT features
@@ -183,16 +183,16 @@ Some tests skip if optional dependencies like xgboost, lightgbm, prophet, or hmm
 |---|---|---|
 | [yfinance](https://github.com/ranaroussi/yfinance) | HG=F (`copper_price`), GC=F (`gold`), ALI=F (`aluminium`), CL=F (`oil_wti`), DX-Y.NYB (`dxy`), USDCNY=X (`usd_cny`), ^GSPC (`sp500`), ^VIX (`vix`) | Free |
 | [FRED](https://fred.stlouisfed.org/) | INDPRO (`indpro`), DFII10 (`real_yield_10y`), T10YIE (`inflation_be_10y`) | Free (API key) |
-| [CFTC COT](https://publicreporting.cftc.gov/) | Copper (contract 085692) commercial and non-commercial net positioning, open interest, speculative ratio; daily rows only | Free (no key) |
+| [CFTC COT](https://publicreporting.cftc.gov/) | Copper (contract 085692) commercial and non-commercial net positioning, open interest, speculative ratio; daily rows only; raw data, not a model feature | Free (no key) |
 
 The other inputs (EIA, Alpha Vantage, inventories, Chile exports, futures basis) and the
 publication lag of each are listed at the top of `src/data_ingestion.py`.
 
 `load_data` logs each input's row count and last date. It leaves out, with a warning, an
-input that is empty, has ended or is too short, and stops if the copper price is stale or
+input that is empty, has ended or is too short, and stops if the copper price lacks the last completed session or
 there are too few rows. Each row holds only values published by its date. FRED figures
-are today's revised values, placed at their usual release date, and delays such as a US
-government shutdown are not modelled.
+industrial production comes from the ALFRED vintage that existed on each row's date, and
+CFTC reports published late are used from when they appeared.
 
 ---
 
@@ -204,8 +204,7 @@ government shutdown are not modelled.
 | **Cross-asset** | Gold/Cu ratio, Oil/Cu ratio, Al-Cu spread %, DXY level & 22d return, USD/CNY, S&P 500 return |
 | **Macro** | Industrial production YoY, real yield level & 22d change, inflation breakeven |
 | **Calendar** | Month sin/cos, Chinese New Year flag, quarter-end flag, US holiday flag, options expiry flag |
-| **COT positioning** | Commercial net, non-commercial (speculative) net, open interest, speculative ratio |
-| **Cointegration** | Error-correction terms (rolling 252d OLS) for cointegrated copper-asset pairs |
+| **Cointegration** | Past-only error-correction terms against each asset (252 daily or 36 monthly rows to start); the Engle-Granger test is reported only |
 | **Regime** | HMM state labels (bear/sideways/bull) + one-hot encoding |
 | **Lags** | 1, 5, 22-day lags of all above features |
 
@@ -261,7 +260,9 @@ from 0 to 1 learned only from forecasts whose outcome was already known.
 ## Configuration
 
 The weekly and monthly notebooks read `config_weekly.yaml` and `config_monthly.yaml`.
-Copy the matching template and add your keys; git ignores both copies:
+Running locally (Python 3.11), copy the matching template and add your keys; git ignores
+both copies. The Kaggle notebooks read the same file from a private dataset and the keys from
+Kaggle Secrets:
 
 ```bash
 cp config_weekly.example.yaml config_weekly.yaml

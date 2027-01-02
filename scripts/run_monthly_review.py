@@ -40,7 +40,7 @@ import pandas as pd
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from src.cointegration import compute_ect, test_cointegration  # noqa: E402
+from src.cointegration import add_cointegration_features  # noqa: E402
 from src.evaluation import (  # noqa: E402
     compare_models, subperiod_metrics, select_best_model,
 )
@@ -54,7 +54,6 @@ logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(mes
 # ── Review configuration ────────────────────────────────────────────────────
 USE_ALPHA_VANTAGE = False     # AV free tier rate-limits (25/day) — off for a quick run
 USE_EIA = False               # EIA electricity series — off for a quick run
-COINT_WINDOW_M = 36           # months for the rolling error-correction terms
 PRIMARY_HORIZON = 3           # months (the headline monthly horizon)
 PERIODS_PER_YEAR = 12
 START = "1990-01-01"
@@ -69,10 +68,6 @@ def _load_cfg() -> dict:
 
 def _secret(cfg: dict, section: str, env: str) -> str | None:
     return os.environ.get(env) or (cfg.get(section, {}) or {}).get("api_key") or None
-
-
-# Economic anchors for the error-correction terms (real load_data column names).
-ECT_ANCHORS = ["gold", "aluminium", "oil_wti", "dxy", "usd_cny"]
 
 
 def main() -> None:
@@ -96,7 +91,7 @@ def main() -> None:
         alpha_vantage_api_key=_secret(cfg, "alpha_vantage", "ALPHA_VANTAGE_API_KEY") if USE_ALPHA_VANTAGE else None,
         eia_api_key=_secret(cfg, "eia", "EIA_API_KEY") if USE_EIA else None,
         include_cot=False,
-        include_lme_basis=True,
+        include_lme_basis=src_cfg.get("lme_cash_3m_basis", False),
         lme_basis_csv=src_cfg.get("lme_basis_csv"),   # real cash/3M feed (D1) if provided
     )
 
@@ -105,17 +100,11 @@ def main() -> None:
     df_raw = attach_altdata_features(
         df_raw, cfg, start=START, fred_api_key=_secret(cfg, "fred", "FRED_API_KEY"))
 
-    # Rolling error-correction terms vs the economic anchors that are present.
-    # (Full-sample Engle-Granger is reported for transparency, but the ECM uses
-    # the rolling fair-value deviation as a feature regardless of the gate.)
-    df_aug = df_raw.copy()
-    present = [a for a in ECT_ANCHORS
-               if a in df_aug.columns and df_aug[a].notna().sum() > COINT_WINDOW_M + 24]
-    print(f"Building rolling ECTs vs: {present}")
-    for a in present:
-        is_c, pval, _beta = test_cointegration(df_aug["copper_price"], df_aug[a])
-        df_aug[f"ect_{a}"] = compute_ect(df_aug["copper_price"], df_aug[a], window=COINT_WINDOW_M)
-        print(f"  ect_{a}: Engle-Granger p={pval:.3f}  (cointegrated={is_c})")
+    # Past-only rolling error-correction terms; Engle-Granger is only reported.
+    df_aug, coint = add_cointegration_features(df_raw)
+    for label, result in coint.items():
+        print(f"  ect_{label}: Engle-Granger p={result['p_value']:.3f}  "
+              f"(cointegrated={result['is_cointegrated']})")
     ect_cols = [c for c in df_aug.columns if c.startswith("ect_")]
 
     feats = build_features(

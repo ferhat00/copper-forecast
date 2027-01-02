@@ -49,5 +49,11 @@ def test_release_dates_are_fridays_or_the_monday_after_a_holiday_week():
     assert list(released) == [pd.Timestamp("2019-06-28"), pd.Timestamp("2019-07-08")]
 
 
+def test_a_report_with_no_open_interest_is_rejected():
+    broken = {**ROWS[0], "open_interest_all": "0"}
+    assert list(parse_cot_rows([broken, ROWS[1]]).index) == [
+        pd.Timestamp(ROWS[1]["report_date_as_yyyy_mm_dd"][:10])]
+
+
 def test_no_reports_means_no_columns():
     assert parse_cot_rows([]).empty
