@@ -232,3 +232,5 @@ config.yaml
 
 # Recorded real observations the tests replay
 !tests/data/*.csv
+# Dated forecasts, committed so they cannot be rewritten unnoticed
+!forecast_log/*.csv
