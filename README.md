@@ -201,9 +201,10 @@ the cutoff as `df.attrs["training_cutoff"]`. For a forecast from the latest date
 `return_live=True` and build the second frame's rows with `live_inputs`.
 
 The notebooks and `scripts/run_monthly_review.py` train on rows up to the cutoff and score
-the last holdout-sized window after it; the rows between let training outcomes mature. When
-no usable row is left after the cutoff, a notebook prints a forecast from the latest date,
-marked as not compared out of sample, and stops.
+the test window, whose dates are the last holdout-sized run of copper rows with a known
+outcome; rows lost to a missing input shrink the window rather than move it. The rows between
+cutoff and window let training outcomes mature. When fewer than two rows can be tested, a
+notebook prints the naive forecast from the latest date and stops.
 
 The futures basis comes from `lme_basis_csv`. Without a usable file it is left out unless
 `lme_basis_try_comex` asks for the COMEX curve.

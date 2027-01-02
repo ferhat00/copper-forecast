@@ -654,37 +654,27 @@ def live_inputs(
     return feats[list(dict.fromkeys(keep))]
 
 
-def comparison_rows(index: pd.DatetimeIndex, cutoff: pd.Timestamp, holdout_size: int) -> np.ndarray:
-    """Rows a model comparison uses: training up to ``cutoff``, then the last
-    ``holdout_size`` rows after it.
+def comparison_rows(
+    index: pd.DatetimeIndex,
+    bars: pd.DatetimeIndex,
+    cutoff: pd.Timestamp,
+    holdout_size: int,
+    horizon: int,
+) -> np.ndarray:
+    """Rows of ``index`` a model comparison uses: training up to ``cutoff``, then
+    the test window.
 
-    The rows left out between the two are where training outcomes mature.
+    ``bars`` are ``load_data``'s rows.  The window is the last ``holdout_size`` of
+    them whose ``horizon`` outcome is known, fixed before incomplete feature rows
+    are dropped: losing rows shrinks the test and never pulls in earlier dates.
+    The rows between the cutoff and the window are where training outcomes mature.
     """
-    after = np.flatnonzero(index > cutoff)
-    keep = np.array(index <= cutoff)
-    keep[after[max(len(after) - holdout_size, 0):]] = True
-    return keep
+    window = bars[:len(bars) - horizon][-holdout_size:]
+    return np.asarray((index <= cutoff) | (index.isin(window) & (index > cutoff)))
 
 
-def live_only_forecast(
-    df_live: pd.DataFrame,
-    X_dev: pd.DataFrame,
-    y_dev: pd.Series,
-    regime_detector=None,
-    **build_kwargs,
-) -> str:
-    """The latest-date forecast for a run whose comparison has no test rows."""
-    from .models import EnsembleModel, LGBMModel, XGBoostModel
-
-    live = live_inputs(df_live, X_dev.columns, regime_detector=regime_detector, **build_kwargs)
-    columns = [c for c in X_dev.columns if c in live.columns]
-    model = EnsembleModel([XGBoostModel(), LGBMModel()])
-    model.fit(X_dev[columns], y_dev)
-    predicted = float(model.predict(live[columns].iloc[-1:])[0])
-    price = float(live["copper_price"].iloc[-1])
-    line = (f"Forecast from {live.index[-1]:%Y-%m-%d}, not compared out of sample: "
-            f"price {price:,.0f}, {y_dev.name} {predicted:+.4f}")
-    # Only a plain log return converts to a price; a volatility-scaled one does not.
-    if str(y_dev.name).startswith("target_ret_"):
-        line += f", implied price {price * np.exp(predicted):,.0f}"
-    return line
+def naive_forecast(df_live: pd.DataFrame) -> str:
+    """The forecast when no comparison can select a model: the price unchanged."""
+    return (f"Naive forecast from {df_live.index[-1]:%Y-%m-%d}, with no out-of-sample "
+            f"comparison to select a model: price unchanged at "
+            f"{df_live['copper_price'].iloc[-1]:,.0f}")

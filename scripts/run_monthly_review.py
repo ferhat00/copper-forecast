@@ -144,7 +144,7 @@ def main() -> None:
     X, y_ret, _ = split_features_targets(
         feats, horizon=PRIMARY_HORIZON, horizon_unit="m", coverage_until=train_cutoff)
     holdout = int(cv_cfg.get("holdout_months", 24))
-    rows = comparison_rows(X.index, train_cutoff, holdout)
+    rows = comparison_rows(X.index, df_raw.index, train_cutoff, holdout, PRIMARY_HORIZON)
     X, y_ret = X[rows], y_ret[rows]
     n_train = int((X.index <= train_cutoff).sum())
     n_test = len(X) - n_train

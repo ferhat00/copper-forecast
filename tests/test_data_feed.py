@@ -35,7 +35,7 @@ from src.altdata import attach_altdata_features
 from src.cointegration import add_cointegration_features
 from src.config import load_config
 from src.feature_engineering import (build_features, comparison_rows, live_inputs,
-                                     live_only_forecast, split_features_targets)
+                                     naive_forecast, split_features_targets)
 from src.regime_detection import RegimeDetector, default_regime_features
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -453,7 +453,9 @@ def model_names():
                 LGBMModel=LGBMModel, EnsembleModel=EnsembleModel,
                 QuantileForecaster=QuantileForecaster, ScenarioEngine=ScenarioEngine,
                 HAS_PROPHET=False, comparison_rows=comparison_rows,
-                live_inputs=live_inputs, live_only_forecast=live_only_forecast)
+                live_inputs=live_inputs, naive_forecast=naive_forecast,
+                plot_forecast_with_ci=lambda *_: SimpleNamespace(
+                    show=lambda: None, update_layout=lambda **_: None))
 
 
 SPLIT = "used = comparison_rows("
@@ -506,7 +508,7 @@ def test_cutting_the_data_leaves_a_notebooks_last_input_row_unchanged(
 def split_settings(notebook):
     """Each notebook's settings, with windows that fit the recording."""
     if notebook == "copper_forecast.ipynb":
-        return dict(settings_of(notebook), forecast_horizon=5)
+        return dict(settings_of(notebook), forecast_horizon=5, ci_alpha=0.8)
     return dict(settings_of(notebook), horizons=[1, 3], ci_alpha=0.8,
                 xgb_device="cpu", xgb_tree_method="hist", lgb_device="cpu")
 
@@ -531,6 +533,13 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     assert space["X_hold"].index.equals(labelled.index[-settings["holdout_size"]:])
     assert space["X_hold"].index[0] > cutoff
 
+    space.update(X_dev_pruned=space["X_dev"], X_hold_pruned=space["X_hold"])
+    run_cells(notebook, space, "q_preds_ret = q_")
+    ranges = space["forecast_df" if freq == "B" else "ci_walk"]
+    dated = df_raw["copper_price"].loc[space["X_hold"].index]
+    np.testing.assert_allclose(
+        ranges["median"], dated * np.exp(space["q_preds_ret"]["median"].values))
+
     space.update(USE_PRUNED=False, kept_cols=None,
                  X_dev_pruned=space["X_dev"], X_pruned_full=space["X"])
     run_cells(notebook, space, LIVE)
@@ -539,18 +548,30 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     assert space["live"]["copper_price"].iloc[-1] == df_live["copper_price"].iloc[-1]
 
 
-def test_an_input_gone_before_the_holdout_still_leaves_a_live_forecast(sources, capsys):
+@pytest.mark.parametrize("notebook, freq, holdout_rows, bars_after_cutoff", [
+    # Twenty days into the 61 between the daily cutoff and its 60-day test window.
+    ("copper_forecast.ipynb", "B", 126, 20),
+    # Right after the monthly cutoff, before every month of its window.
+    ("copper_forecast_monthly.ipynb", "M", 7, 1),
+])
+def test_an_input_gone_before_the_test_window_leaves_the_naive_forecast(
+        sources, capsys, notebook, freq, holdout_rows, bars_after_cutoff):
     pytest.importorskip("hmmlearn")
-    notebook = "copper_forecast_monthly.ipynb"
     settings = split_settings(notebook)
-    aluminium_stops(sources, "2020-06-01")
-    df_raw, df_live = load("M", holdout_rows=7, return_live=True)
+    healthy = load(freq, holdout_rows=holdout_rows)
+    stops = healthy.index[healthy.index.get_loc(healthy.attrs["training_cutoff"])
+                          + bars_after_cutoff]
+    aluminium_stops(sources, stops.replace(day=1) if freq == "M" else stops)
+    df_raw, df_live = load(freq, holdout_rows=holdout_rows, return_live=True)
     space = feature_cells(notebook, df_raw, settings, df_live=df_live, **model_names())
 
+    # Rows between the cutoff and the window survive; none of them is scored.
     with pytest.raises(RuntimeError, match="Comparison unavailable: 0 usable rows"):
         run_cells(notebook, space, SPLIT)
 
-    assert "Forecast from 2020-12-31, not compared out of sample" in capsys.readouterr().out
+    price = YAHOO.loc["2020-12-31", "copper_price"]
+    assert (f"Naive forecast from 2020-12-31, with no out-of-sample comparison to select "
+            f"a model: price unchanged at {price:,.0f}") in capsys.readouterr().out
 
 
 def test_the_regime_is_fitted_only_on_rows_up_to_the_cutoff(sources):
