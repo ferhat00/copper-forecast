@@ -137,6 +137,8 @@ band = recentre_interval(quantiles.predict(X.tail(1)), forecast)  # lower, media
 copper-forecast/
 ├── copper_forecast.ipynb          # Main notebook (start here)
 ├── requirements.txt               # Python dependencies
+├── scripts/                       # Monthly review; experimental forecast log
+├── forecast_log/                  # Dated experimental forecasts
 ├── README.md
 ├── src/
 │   ├── data_ingestion.py          # yfinance + FRED + COT download pipeline
@@ -146,6 +148,7 @@ copper-forecast/
 │   ├── models_hybrid.py           # Linear backbone + ML residual correction
 │   ├── models_stacking.py         # Stacking ensemble with Ridge meta-learner
 │   ├── models_scaled.py           # Scales any forecast toward naive
+│   ├── fair_value.py              # Experimental 3-month forecast and its log (failed its test)
 │   ├── evaluation.py              # Walk-forward CV, OOS backtest, model selection
 │   ├── visualization.py           # Plotly interactive charts + regime overlay
 │   ├── scenario_analysis.py       # What-if scenario engine
@@ -162,6 +165,7 @@ copper-forecast/
     ├── test_data_feed.py          # Data loading on recorded observations
     ├── test_data_ingestion_keys.py  # API keys never reach the log
     ├── test_kaggle_notebooks.py   # Kaggle notebooks read settings in place
+    ├── test_fair_value_log.py     # The experimental forecast and its log
     └── data/                      # The recorded observations
 ```
 
@@ -279,6 +283,31 @@ walk-forward score, such as the stacking ensemble, is never picked.
 
 Every model is also scored scaled toward naive (`Scaled(...)`), with a factor
 from 0 to 1 learned only from forecasts whose outcome was already known.
+
+---
+
+## Experimental 3-month fair-value log
+
+**This signal failed its test. The published forecast stays naive.** It regresses the log
+copper price separately on gold, WTI oil, the dollar index and the yuan, forecasts the
+63-session return from the four gaps, and scales that forecast toward naive
+(`src/fair_value.py`). The test, fixed before it was run, asked it to beat naive in at least
+four of six LME metals with a White Reality Check p-value below 0.05. It beat naive in none,
+and p was 0.130. On COMEX copper, the series logged here, it had 10.6% less squared error
+than naive from 2012 to 2026, but 41.6% more in the late 1990s.
+
+The log gathers forecasts made before their outcomes, to compare with naive later:
+
+```bash
+python scripts/log_fair_value_forecast.py
+```
+
+Each run adds the forecast from the last completed COMEX session to
+`forecast_log/fair_value_3m_experimental.csv`, fills in the price 63 sessions after each
+older forecast once known, and prints the skill against naive. Logged forecasts are never
+rewritten. Nothing runs this on a schedule: run it for each date you want logged (weekly
+is enough) and commit the file. Forecasts a week apart share most of their 63 sessions, so
+many rows amount to only a few independent outcomes.
 
 ---
 

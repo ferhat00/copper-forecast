@@ -1,0 +1,2 @@
+status,as_of,logged_on,horizon_sessions,naive_usd_t,raw_log_return,scale,forecast_log_return,forecast_usd_t,settled_on,outcome_usd_t
+experimental: failed its test,2026-12-31,2027-01-02,63,13186.93,-0.000931,0.502544,-0.000468,13180.77,,
