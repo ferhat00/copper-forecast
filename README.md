@@ -190,10 +190,7 @@ publication lag of each are listed at the top of `src/data_ingestion.py`.
 
 `load_data` logs each input's row count and last date. It leaves out, with a warning, an
 input that is empty, has ended or is too short, and stops if the copper price lacks the
-last completed session or there are too few rows. With no `end` date the Yahoo download
-stops before the computer's current date, so a run in the evening after a session (from
-18:00 New York time, while the date is still that day) stops with that error; pass
-tomorrow as `end`.
+last completed session or there are too few rows.
 
 What "known on the row's date" covers, and where it does not:
 

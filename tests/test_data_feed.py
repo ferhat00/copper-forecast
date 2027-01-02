@@ -185,6 +185,28 @@ def test_it_stops_on_a_stale_copper_price_or_too_few_rows(sources):
         load("M", min_rows=65)
 
 
+@pytest.mark.parametrize("freq", ["B", "M"])
+def test_with_no_end_date_the_session_just_closed_is_requested(sources, freq):
+    evening = pd.Timestamp("2020-12-31 18:30", tz="America/New_York")
+    closed = data_ingestion._latest_closed_date
+    sources.setattr(data_ingestion, "_latest_closed_date", lambda now=None: closed(evening))
+    served = data_ingestion.fetch_yfinance
+
+    def yahoo(start, end=None, tickers=None):
+        # Yahoo's end is exclusive, and an omitted one is that day's date.
+        return served(start=start, end=end or "2020-12-31")
+
+    sources.setattr(data_ingestion, "fetch_yfinance", yahoo)
+
+    assert load(freq, end=None).index[-1] == pd.Timestamp("2020-12-31")
+
+    # A source that has not yet got that session still stops the load.
+    sources.setattr(data_ingestion, "fetch_yfinance",
+                    lambda start, end=None, tickers=None: served(start=start, end="2020-12-31"))
+    with pytest.raises(ValueError, match="before the last completed session 2020-12-31"):
+        load(freq, end=None)
+
+
 def test_industrial_production_moves_on_its_release_day(sources):
     daily = load("B")["indpro"]
     vintage = VINTAGES[VINTAGES.realtime_start <= "2019-02-15"].groupby("date")["value"].last()

@@ -996,9 +996,7 @@ def load_data(
         First row (ISO date).
     end:
         Data are taken from before this date.  Defaults to now; a session still
-        trading is not a row.  Without it the Yahoo request stops before the
-        computer's date, so on the evening of a session (from 18:00 New York
-        time) the load raises; pass tomorrow's date.
+        trading is not a row.
     fred_api_key, alpha_vantage_api_key, eia_api_key:
         Keys for those sources; each is skipped without one (FRED also reads
         ``FRED_API_KEY``).
@@ -1027,10 +1025,13 @@ def load_data(
     latest = _latest_closed_date()
     if end:
         latest = min(latest, pd.Timestamp(end) - pd.Timedelta(days=1))
+    # Yahoo's end is exclusive and defaults to the computer's date, which can
+    # still be the date of a session that has closed.
+    price_end = end or (latest + pd.Timedelta(days=1)).date().isoformat()
     # Early observations so the first rows already have a released value.
     warmup = (pd.Timestamp(start) - pd.DateOffset(months=4)).date().isoformat()
 
-    market = fetch_yfinance(start=start, end=end)
+    market = fetch_yfinance(start=start, end=price_end)
     market = _valid_prices(market.loc[market.index <= latest].sort_index())
     if "copper_price" not in market.columns or market["copper_price"].dropna().empty:
         raise ValueError("load_data: no copper price from Yahoo (HG=F)")
@@ -1048,7 +1049,7 @@ def load_data(
     if eia_api_key:
         sources.append(fetch_eia(start=warmup, end=end, api_key=eia_api_key))
     if include_lme_basis:
-        sources.append(fetch_lme_cash_3m(start=start, end=end, csv_path=lme_basis_csv))
+        sources.append(fetch_lme_cash_3m(start=start, end=price_end, csv_path=lme_basis_csv))
     if freq == "M":
         for wanted, exchange in ((include_lme_inventory, "lme"), (include_shfe_inventory, "shfe")):
             if wanted:
