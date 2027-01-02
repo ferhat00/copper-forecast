@@ -29,9 +29,12 @@ ROWS_2023 = json.loads((DATA / "cftc_085692_2023.json").read_text())
 
 def test_the_request_is_one_the_api_accepts(monkeypatch):
     def get(url, params, timeout):
+        fields = [field.strip() for field in params["$select"].split(",")]
         # The live API answers 400, "Star selections must come at the start of
         # the select-list", when a star follows a named field.
-        assert params["$select"].startswith("*")
+        assert fields[0] == "*"
+        # A star leaves out the publication time, and a report without one is dropped.
+        assert ":created_at" in fields
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: ROWS_2023)
 
     monkeypatch.setattr("src.cot_data.requests.get", get)
@@ -39,6 +42,7 @@ def test_the_request_is_one_the_api_accepts(monkeypatch):
     cot = fetch_cot_data("2023-01-01", "2023-04-30")
 
     assert (cot.index[0], cot.index[-1]) == (pd.Timestamp("2023-01-03"), pd.Timestamp("2023-04-11"))
+    assert cot.loc["2023-01-03", "noncommercial_net"] == -4566
 
 
 def test_net_positions_from_the_reports():

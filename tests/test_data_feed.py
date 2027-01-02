@@ -565,6 +565,35 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     assert space["live"]["copper_price"].iloc[-1] == df_live["copper_price"].iloc[-1]
 
 
+@pytest.mark.parametrize("notebook, freq, holdout_rows", [
+    ("copper_forecast.ipynb", "B", 126),
+    ("copper_forecast_monthly.ipynb", "M", 7),
+])
+def test_an_input_gone_only_from_the_latest_rows_is_left_out_of_the_final_fit(
+        sources, notebook, freq, holdout_rows):
+    pytest.importorskip("hmmlearn")
+    settings = split_settings(notebook)
+    aluminium_stops(sources, "2020-10-01")
+    df_raw, df_live = load(freq, holdout_rows=holdout_rows, return_live=True)
+    names = model_names()
+    space = feature_cells(notebook, df_raw, settings, df_live=df_live, **names)
+    run_cells(notebook, space, SPLIT)
+    # Ridge refuses a row whose columns are not the ones it was fitted on, which
+    # the naive model would accept.
+    model = names["LinearModel"]()
+    space.update(USE_PRUNED=False, kept_cols=None, oos_models={"Linear": model},
+                 best_oos="Linear", best_oos_name="Linear",
+                 X_dev_pruned=space["X_dev"], X_pruned_full=space["X"])
+
+    run_cells(notebook, space, LIVE)
+
+    fitted = list(model._pipe.feature_names_in_)
+    assert "alu_copper_spread_pct" in space["X"] and "alu_copper_spread_pct" not in fitted
+    assert fitted == list(space["live"][[c for c in space["X"] if c in space["live"]]])
+    assert space["live"]["copper_price"].iloc[-1] == YAHOO.loc["2020-12-31", "copper_price"]
+    assert np.isfinite(space["forecast_price"])
+
+
 @pytest.mark.parametrize("notebook, freq, holdout_rows, bars_after_cutoff", [
     # Twenty days into the 61 between the daily cutoff and its 60-day test window.
     ("copper_forecast.ipynb", "B", 126, 20),
