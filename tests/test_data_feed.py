@@ -540,7 +540,9 @@ def test_a_notebook_trains_to_the_cutoff_and_forecasts_from_the_latest_date(
     np.testing.assert_allclose(
         ranges["median"], dated * np.exp(space["q_preds_ret"]["median"].values))
 
-    run_cells(notebook, space, "actual_hold = price_hold")
+    # The monthly cell above ends with its coverage check; the daily one has its own cell.
+    if freq == "B":
+        run_cells(notebook, space, "# Coverage check:")
     ahead = settings["forecast_horizon" if freq == "B" else "primary_horizon"]
     low, high = (dated * np.exp(space["q_preds_ret"][q].values) for q in ("lower", "upper"))
     at_horizon = df_raw["copper_price"].shift(-ahead).loc[dated.index]
