@@ -47,6 +47,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .cointegration import DEFAULT_PAIRS, add_cointegration_features
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -68,9 +70,8 @@ CURATED_PREFIXES = (
     "lme_copper_inv", "shfe_copper_inv", "chile_cu_exports",
     # Macro / monetary backdrop
     "real_yield", "infl_be", "indpro_yoy",
-    "china_pmi", "china_mfg",
     # USD & cross-asset relative value
-    "dxy", "cny_usd", "gold_copper_ratio", "oil_copper_ratio",
+    "dxy", "usd_cny", "gold_copper_ratio", "oil_copper_ratio",
     "alu_copper_spread", "sp500_ret",
     # Cointegration error-correction terms (mean-reversion signal)
     "ect_",
@@ -424,8 +425,8 @@ def build_features(
     if "gold" in df.columns:
         series["gold_copper_ratio"] = df["gold"] / cp.replace(0, np.nan)
 
-    if "oil" in df.columns:
-        series["oil_copper_ratio"] = df["oil"] / cp.replace(0, np.nan)
+    if "oil_wti" in df.columns:
+        series["oil_copper_ratio"] = df["oil_wti"] / cp.replace(0, np.nan)
 
     if "aluminium" in df.columns:
         series["alu_copper_spread_pct"] = (df["aluminium"] - cp) / cp.replace(0, np.nan)
@@ -435,8 +436,8 @@ def build_features(
         for n in return_lags:
             series[f"dxy_ret_{n}{u}"] = np.log(df["dxy"] / df["dxy"].shift(n))
 
-    if "cny_usd" in df.columns:
-        series["cny_usd_level"] = df["cny_usd"]
+    if "usd_cny" in df.columns:
+        series["usd_cny_level"] = df["usd_cny"]
 
     if "sp500" in df.columns:
         for n in return_lags:
@@ -445,7 +446,10 @@ def build_features(
     # -----------------------------------------------------------------------
     # Macro / fundamental features
     # -----------------------------------------------------------------------
-    if "indpro" in df.columns:
+    if "indpro_yoy" in df.columns:
+        # load_data's rate compares two months of one release.
+        series["indpro_yoy"] = df["indpro_yoy"]
+    elif "indpro" in df.columns:
         series["indpro_yoy"] = df["indpro"].pct_change(yoy_periods)
 
     if "real_yield_10y" in df.columns:
@@ -453,14 +457,10 @@ def build_features(
         for n in return_lags:
             series[f"real_yield_change_{n}{u}"] = df["real_yield_10y"].diff(n)
 
-    if "inflation_breakeven" in df.columns:
-        series["infl_be_level"] = df["inflation_breakeven"]
+    if "inflation_be_10y" in df.columns:
+        series["infl_be_level"] = df["inflation_be_10y"]
 
     # ── Monthly-only fundamental features (gracefully skipped if absent) ─────
-    if "china_pmi_nbs" in df.columns:
-        series["china_pmi_diffusion"] = df["china_pmi_nbs"] - 50.0
-    if "china_mfg_prod" in df.columns:
-        series["china_mfg_yoy"] = df["china_mfg_prod"].pct_change(yoy_periods)
     for inv_col in ("lme_copper_inv", "shfe_copper_inv"):
         if inv_col in df.columns:
             series[f"{inv_col}_chg_3"] = df[inv_col].pct_change(3)
@@ -527,6 +527,7 @@ def split_features_targets(
     horizon_unit: str = "d",
     target_kind: str = "ret",
     min_col_coverage: float = 0.0,
+    coverage_until: Optional[pd.Timestamp] = None,
 ) -> tuple[pd.DataFrame, pd.Series, pd.Series]:
     """Separate features, target return series, and target price series.
 
@@ -555,6 +556,10 @@ def split_features_targets(
         rows but fewer columns; a lower value keeps more columns but truncates
         to the shortest survivor.
 
+    coverage_until:
+        The training cutoff.  Only rows up to it decide which columns are empty
+        or cover too little, so later rows do not choose the columns.
+
     Returns
     -------
     X : pd.DataFrame
@@ -578,20 +583,25 @@ def split_features_targets(
     feature_cols = [c for c in feats.columns if c not in target_cols]
 
     X = feats[feature_cols]
+    if "regime" in X.columns:
+        # A date too early to have a regime label is still a usable row.
+        X = X.assign(regime=X["regime"].fillna(-1))
     y_ret = feats[target_ret_col]
     y_price = feats[target_price_col]
 
     if drop_nan:
         # Drop columns that are entirely NaN (e.g. a failed API fetch) so they
         # don't cause every row to be eliminated by the row-wise all() check.
-        X = X.dropna(axis=1, how="all")
+        X = X.loc[:, X.loc[:coverage_until].notna().any()]
 
         target_ok = y_ret.notna() & y_price.notna()
 
         # Coverage guard: drop short-history columns before the row-wise all()
         # so one late-starting series can't collapse the long-history core.
         if min_col_coverage > 0.0 and target_ok.any():
-            coverage = X.loc[target_ok].notna().mean()
+            # Which targets exist depends on prices after the cutoff.
+            seen = X.loc[target_ok] if coverage_until is None else X.loc[:coverage_until]
+            coverage = seen.notna().mean()
             keep = coverage[coverage >= min_col_coverage].index
             dropped = [c for c in X.columns if c not in keep]
             if dropped:
@@ -609,3 +619,62 @@ def split_features_targets(
         y_price = y_price[mask]
 
     return X, y_ret, y_price
+
+
+def live_inputs(
+    df_live: pd.DataFrame,
+    columns,
+    regime_detector=None,
+    **build_kwargs,
+) -> pd.DataFrame:
+    """Feature rows for a forecast from the latest date.
+
+    ``df_live`` is ``load_data``'s latest-date frame.  The result carries those
+    of ``columns`` that it can still supply, the targets and ``copper_price``, so
+    a forecast's features and price come from one row.  Raises when the last row
+    lacks one of them.
+    """
+    columns = list(columns)
+    pairs = [p for p in DEFAULT_PAIRS if any(c.startswith(f"ect_{p[1]}") for c in columns)]
+    df_aug, _ = add_cointegration_features(df_live, pairs=pairs, diagnose=False)
+    feats = build_features(df_aug, **build_kwargs)
+    carry = [c for c in df_aug.columns
+             if (c.startswith("ect_") or c == "copper_basis_pct") and c not in feats.columns]
+    feats = feats.join(df_aug[carry])
+    if regime_detector is not None:
+        feats["regime"] = regime_detector.predict(feats)
+        for i in range(regime_detector.n_regimes):
+            feats[f"regime_{i}"] = (feats["regime"] == i).astype(float)
+    use = [c for c in columns if c in feats.columns]
+    blank = [c for c in use if pd.isna(feats[c].iloc[-1])]
+    if blank:
+        raise ValueError(
+            f"live forecast: {feats.index[-1]:%Y-%m-%d} has no value for {', '.join(blank)}")
+    keep = use + [c for c in feats.columns if c.startswith("target_") or c == "copper_price"]
+    return feats[list(dict.fromkeys(keep))]
+
+
+def comparison_rows(
+    index: pd.DatetimeIndex,
+    bars: pd.DatetimeIndex,
+    cutoff: pd.Timestamp,
+    holdout_size: int,
+    horizon: int,
+) -> np.ndarray:
+    """Rows of ``index`` a model comparison uses: training up to ``cutoff``, then
+    the test window.
+
+    ``bars`` are ``load_data``'s rows.  The window is the last ``holdout_size`` of
+    them whose ``horizon`` outcome is known, fixed before incomplete feature rows
+    are dropped: losing rows shrinks the test and never pulls in earlier dates.
+    The rows between the cutoff and the window are where training outcomes mature.
+    """
+    window = bars[:len(bars) - horizon][-holdout_size:]
+    return np.asarray((index <= cutoff) | (index.isin(window) & (index > cutoff)))
+
+
+def naive_forecast(df_live: pd.DataFrame) -> str:
+    """The forecast when no comparison can select a model: the price unchanged."""
+    return (f"Naive forecast from {df_live.index[-1]:%Y-%m-%d}, with no out-of-sample "
+            f"comparison to select a model: price unchanged at "
+            f"{df_live['copper_price'].iloc[-1]:,.0f}")

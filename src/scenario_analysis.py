@@ -48,7 +48,7 @@ SCENARIO_TEMPLATES: dict[str, dict[str, float]] = {
     "china_demand_surge": {
         "sp500_ret_22d": 0.03,
         "indpro_yoy": 0.05,
-        "cny_usd_level": -0.02,      # CNY appreciates (relative shock)
+        "usd_cny_level": -0.02,      # CNY appreciates (relative shock)
     },
     "supply_disruption": {
         "copper_ret_1d": 0.01,        # short-term supply squeeze

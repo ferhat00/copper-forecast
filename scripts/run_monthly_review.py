@@ -19,8 +19,8 @@ asymmetric), DMA — all interpretable, all subclassing ``BaseForecaster``.
 
 Notes
 -----
-* The LME cash-3M basis is SYNTHETIC unless ``lme_basis_csv`` is supplied, so the
-  Futures-Basis row here is illustrative plumbing, not a real carry signal.
+* Without ``lme_basis_csv`` there is no deep-history copper basis, so it is left
+  out and the Futures-Basis row forecasts like the random walk.
 * Alpha Vantage / EIA are off by default (AV free tier rate-limits at 25/day);
   flip the flags below to include them.
 
@@ -40,11 +40,13 @@ import pandas as pd
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from src.cointegration import compute_ect, test_cointegration  # noqa: E402
+from src.cointegration import add_cointegration_features  # noqa: E402
 from src.evaluation import (  # noqa: E402
     compare_models, subperiod_metrics, select_best_model,
 )
-from src.feature_engineering import build_features, split_features_targets  # noqa: E402
+from src.feature_engineering import (  # noqa: E402
+    build_features, comparison_rows, split_features_targets,
+)
 from src.data_ingestion import load_data  # noqa: E402
 from src.model_lineup import build_model_lineup, build_density_layer  # noqa: E402
 from src.altdata import attach_altdata_features  # noqa: E402
@@ -54,7 +56,6 @@ logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(mes
 # ── Review configuration ────────────────────────────────────────────────────
 USE_ALPHA_VANTAGE = False     # AV free tier rate-limits (25/day) — off for a quick run
 USE_EIA = False               # EIA electricity series — off for a quick run
-COINT_WINDOW_M = 36           # months for the rolling error-correction terms
 PRIMARY_HORIZON = 3           # months (the headline monthly horizon)
 PERIODS_PER_YEAR = 12
 START = "1990-01-01"
@@ -71,10 +72,6 @@ def _secret(cfg: dict, section: str, env: str) -> str | None:
     return os.environ.get(env) or (cfg.get(section, {}) or {}).get("api_key") or None
 
 
-# Economic anchors for the error-correction terms (real load_data column names).
-ECT_ANCHORS = ["gold", "aluminium", "oil_wti", "dxy", "usd_cny"]
-
-
 def main() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8")   # Windows console is cp1252
@@ -87,7 +84,7 @@ def main() -> None:
 
     print("Loading monthly data (yfinance + FRED"
           f"{' + AlphaVantage' if USE_ALPHA_VANTAGE else ''}"
-          f"{' + EIA' if USE_EIA else ''}; LME basis = synthetic) …")
+          f"{' + EIA' if USE_EIA else ''}; LME basis only from a real feed) …")
     src_cfg = cfg.get("sources", {}) or {}
     df_raw = load_data(
         start=START,
@@ -96,26 +93,24 @@ def main() -> None:
         alpha_vantage_api_key=_secret(cfg, "alpha_vantage", "ALPHA_VANTAGE_API_KEY") if USE_ALPHA_VANTAGE else None,
         eia_api_key=_secret(cfg, "eia", "EIA_API_KEY") if USE_EIA else None,
         include_cot=False,
-        include_lme_basis=True,
+        holdout_rows=(int(cfg["cv"].get("holdout_months", 24))
+                      + max(cfg["features"]["horizons"])),
+        include_lme_basis=src_cfg.get("lme_cash_3m_basis", False),
         lme_basis_csv=src_cfg.get("lme_basis_csv"),   # real cash/3M feed (D1) if provided
+        lme_basis_try_comex=src_cfg.get("lme_basis_try_comex", False),
     )
+    train_cutoff = df_raw.attrs["training_cutoff"]
 
-    # Phase-4 alt-data: attach GPR/EPU, news sentiment, and a real LME basis when
-    # the corresponding config flags are on (all off by default => no-op offline).
+    # Alternative data: GPR/EPU and news sentiment when their config flags are on
+    # (all off by default => no-op offline).
     df_raw = attach_altdata_features(
         df_raw, cfg, start=START, fred_api_key=_secret(cfg, "fred", "FRED_API_KEY"))
 
-    # Rolling error-correction terms vs the economic anchors that are present.
-    # (Full-sample Engle-Granger is reported for transparency, but the ECM uses
-    # the rolling fair-value deviation as a feature regardless of the gate.)
-    df_aug = df_raw.copy()
-    present = [a for a in ECT_ANCHORS
-               if a in df_aug.columns and df_aug[a].notna().sum() > COINT_WINDOW_M + 24]
-    print(f"Building rolling ECTs vs: {present}")
-    for a in present:
-        is_c, pval, _beta = test_cointegration(df_aug["copper_price"], df_aug[a])
-        df_aug[f"ect_{a}"] = compute_ect(df_aug["copper_price"], df_aug[a], window=COINT_WINDOW_M)
-        print(f"  ect_{a}: Engle-Granger p={pval:.3f}  (cointegrated={is_c})")
+    # Past-only rolling error-correction terms; Engle-Granger is only reported.
+    df_aug, coint = add_cointegration_features(df_raw)
+    for label, result in coint.items():
+        print(f"  ect_{label}: Engle-Granger p={result['p_value']:.3f}  "
+              f"(cointegrated={result['is_cointegrated']})")
     ect_cols = [c for c in df_aug.columns if c.startswith("ect_")]
 
     feats = build_features(
@@ -142,12 +137,23 @@ def main() -> None:
     # split_features_targets doesn't decimate the sample.
     X_all = feats[[c for c in feats.columns
                    if not c.startswith("target_") and c != "copper_price"]]
-    keep = [c for c in X_all.columns if X_all[c].notna().mean() >= 0.80]
+    keep = [c for c in X_all.columns if X_all[c].loc[:train_cutoff].notna().mean() >= 0.80]
     feats = feats[keep + [c for c in feats.columns
                           if c.startswith("target_") or c == "copper_price"]]
 
     X, y_ret, _ = split_features_targets(
-        feats, horizon=PRIMARY_HORIZON, horizon_unit="m")
+        feats, horizon=PRIMARY_HORIZON, horizon_unit="m", coverage_until=train_cutoff)
+    holdout = int(cv_cfg.get("holdout_months", 24))
+    rows = comparison_rows(X.index, df_raw.index, train_cutoff, holdout, PRIMARY_HORIZON)
+    X, y_ret = X[rows], y_ret[rows]
+    n_train = int((X.index <= train_cutoff).sum())
+    n_test = len(X) - n_train
+    if n_test < 2:
+        print(f"Comparison unavailable: no usable rows after the training cutoff "
+              f"{train_cutoff:%Y-%m}")
+        return
+    print(f"Scored out of sample: {n_test} months, "
+          f"{X.index[n_train]:%Y-%m} -> {X.index[-1]:%Y-%m}")
     print(f"Design matrix: {X.shape[0]} monthly rows x {X.shape[1]} features "
           f"({X.index.min():%Y-%m} -> {X.index.max():%Y-%m})")
     ect_in_X = [c for c in X.columns if c.startswith("ect_")]
@@ -160,7 +166,7 @@ def main() -> None:
 
     summary, cv_results = compare_models(
         models, X, y_ret,
-        initial_train_size=cv_cfg["initial_train_size"],
+        initial_train_size=n_train,
         step_size=cv_cfg["step_size"],
         horizon=PRIMARY_HORIZON,
         rolling_window=cv_cfg.get("rolling_window"),
@@ -233,11 +239,10 @@ def main() -> None:
         conformal_alpha=0.80,
     )
     if density:
-        holdout = int(cv_cfg.get("holdout_months", 24))
-        split = len(X) - holdout
+        split = n_train
         purge = max(PRIMARY_HORIZON - 1, 0)
         print(f"\nDensity layer — 80% interval calibration on the last "
-              f"{holdout}m (coverage target 0.80):")
+              f"{n_test}m (coverage target 0.80):")
         for label, dmodel in density.items():
             try:
                 dmodel.fit(X.iloc[:split - purge], y_ret.iloc[:split - purge])
@@ -250,9 +255,9 @@ def main() -> None:
             except Exception as exc:
                 print(f"  {label:<14} unavailable: {exc}")
 
-    print("\nNote: the Futures-Basis row uses a SYNTHETIC basis (no real LME "
-          "cash-3M feed); set sources.lme_cash_3m_basis + supply a real cash/3M "
-          "feed for a genuine carry signal.")
+    if "copper_basis_pct" not in X.columns:
+        print("\nNote: no real LME cash-3M feed, so the Futures-Basis row forecasts "
+              "like the random walk; set sources.lme_basis_csv for a carry signal.")
 
 
 if __name__ == "__main__":

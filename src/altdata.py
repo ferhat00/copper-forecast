@@ -8,9 +8,6 @@ empty frame) when its network/API/file is unavailable, matching the rest of the
 data layer — so toggling a feature on never breaks an offline run.
 
 Sources (config_monthly.yaml flags in brackets):
-  * LME cash-3M basis        [sources.lme_cash_3m_basis]  -> copper_basis_pct
-        reuses src.data_ingestion.fetch_lme_cash_3m (CSV -> real COMEX -> synthetic).
-        The one credible *level* beater (Cortazar et al. 2024).
   * GPR + EPU                [features.add_gpr_epu]       -> gpr, epu
         geopolitical-risk (Caldara-Iacoviello) + economic-policy-uncertainty;
         copper long-run *volatility* drivers (Jia et al. 2023).  EPU via FRED;
@@ -46,29 +43,6 @@ def _month_end(df: pd.DataFrame) -> pd.DataFrame:
         return _resample_to_month_end(out)
     except Exception:
         return out.resample("ME").last()
-
-
-def load_lme_basis(
-    start: str,
-    end: Optional[str] = None,
-    csv_path: Optional[str] = None,
-    try_comex: bool = False,
-    freq: str = "M",
-) -> pd.DataFrame:
-    """LME cash-3M basis as ``copper_basis_pct`` (+ spread). Reuses the data layer.
-
-    ``try_comex=False`` by default to keep offline runs network-free; pass
-    ``csv_path`` (a real licensed cash/3M feed) for a genuine carry signal.
-    """
-    try:
-        from src.data_ingestion import fetch_lme_cash_3m
-    except Exception as exc:  # pragma: no cover
-        logger.warning("altdata: data_ingestion.fetch_lme_cash_3m unavailable (%s)", exc)
-        return pd.DataFrame()
-    basis = fetch_lme_cash_3m(start=start, end=end, csv_path=csv_path, try_comex=try_comex)
-    if basis is None or basis.empty:
-        return pd.DataFrame()
-    return _month_end(basis) if freq == "M" else basis
 
 
 def load_gpr_epu(
@@ -152,21 +126,12 @@ def attach_altdata_features(
     """Join the alt-data columns enabled in ``cfg`` onto ``df`` (left join on index).
 
     Reads ``cfg['features']`` flags (``add_gpr_epu``, ``add_news_sentiment``) and
-    ``cfg['sources']`` (``lme_cash_3m_basis`` + optional ``lme_basis_csv``,
-    ``gpr_csv_path``, ``news_sentiment_csv``).  Never raises — a failing source is
+    ``cfg['sources']`` (``gpr_csv_path``, ``news_sentiment_csv``).  Never raises — a failing source is
     logged and skipped, returning ``df`` unchanged for that source.
     """
     feats = (cfg or {}).get("features", {}) or {}
     sources = (cfg or {}).get("sources", {}) or {}
     out = df.copy()
-
-    if sources.get("lme_cash_3m_basis") and "copper_basis_pct" not in out.columns:
-        basis = load_lme_basis(start, end, csv_path=sources.get("lme_basis_csv"),
-                               try_comex=bool(sources.get("lme_basis_try_comex", False)),
-                               freq=freq)
-        if not basis.empty:
-            out = out.join(basis, how="left")
-            logger.info("altdata: attached LME basis (%d rows)", basis.shape[0])
 
     if feats.get("add_gpr_epu"):
         ge = load_gpr_epu(start, end, fred_api_key=fred_api_key,

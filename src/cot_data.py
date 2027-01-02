@@ -1,15 +1,14 @@
 """
 cot_data.py
 ===========
-Download and process CFTC Commitments of Traders (COT) data for copper.
+CFTC Commitments of Traders (COT) positioning for COMEX copper.
 
-The COT report is published weekly (Friday, for Tuesday reporting date).
-This module fetches the data and aligns it to a daily frequency via
-forward-fill for integration with the main feature pipeline.
-
-Data source priority:
-  1. Nasdaq Data Link (formerly Quandl) — ``CFTC/088691_FO_ALL``
-  2. Synthetic fallback (for offline / no-API-key scenarios)
+The report counts positions as of a date before its publication.  A report is
+used from the business day after the publication time the CFTC's public
+reporting API records for it (legacy report, futures and options combined; no
+key is needed).  Reports loaded into that platform in bulk carry the load time,
+not their release, so they are left out, as is any report with no time.  History
+therefore starts in September 2022.
 """
 
 from __future__ import annotations
@@ -17,146 +16,108 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-import numpy as np
 import pandas as pd
+import requests
 
 logger = logging.getLogger(__name__)
 
-# CFTC commodity code for copper (Comex)
-COT_DATASET = "CFTC/088691_FO_ALL"
+COT_URL = "https://publicreporting.cftc.gov/resource/jun7-fc8e.json"
+# CFTC contract market code of COMEX copper.  088691 is gold.
+COPPER_CONTRACT = "085692"
+
+_FIELDS = {
+    "noncomm_long": "noncomm_positions_long_all",
+    "noncomm_short": "noncomm_positions_short_all",
+    "comm_long": "comm_positions_long_all",
+    "comm_short": "comm_positions_short_all",
+    "open_interest": "open_interest_all",
+}
 
 
-def fetch_cot_data(
-    start: str = "2010-01-01",
-    end: Optional[str] = None,
-    api_key: Optional[str] = None,
-) -> pd.DataFrame:
-    """Download COT data for copper from Nasdaq Data Link.
+def fetch_cot_data(start: str = "2010-01-01", end: Optional[str] = None) -> pd.DataFrame:
+    """Download weekly copper positioning.
 
     Parameters
     ----------
-    start:
-        ISO date string for the start of the window.
-    end:
-        ISO date string for the end.  Defaults to today.
-    api_key:
-        Nasdaq Data Link API key.  Falls back to environment variable
-        ``NASDAQ_DATA_LINK_API_KEY``, then to synthetic data.
+    start, end:
+        ISO date window on the Tuesday report date.  ``end`` defaults to today.
 
     Returns
     -------
     pd.DataFrame
-        Weekly COT data with derived columns:
-        ``commercial_net``, ``noncommercial_net``, ``open_interest``,
-        ``spec_ratio``.
+        ``commercial_net``, ``noncommercial_net``, ``open_interest`` and
+        ``spec_ratio`` and ``published`` (New York date), indexed by report date.
+        Empty when the request fails.
     """
-    import os
-
     if end is None:
         end = pd.Timestamp.today().strftime("%Y-%m-%d")
-
-    key = api_key or os.environ.get("NASDAQ_DATA_LINK_API_KEY")
-    df = None
-
-    if key:
-        try:
-            import nasdaqdatalink
-            nasdaqdatalink.ApiConfig.api_key = key
-            raw = nasdaqdatalink.get(
-                COT_DATASET,
-                start_date=start,
-                end_date=end,
-            )
-            df = _parse_cot_raw(raw)
-            logger.info("COT: fetched %d weekly observations from Nasdaq Data Link", len(df))
-        except Exception as exc:
-            logger.warning("COT: Nasdaq Data Link fetch failed — %s", exc)
-
-    if df is None:
-        logger.warning(
-            "COT: No API key or fetch failed. Generating synthetic COT data."
-        )
-        df = _synthetic_cot(start, end)
-
+    query = {
+        "$select": "*, :created_at",
+        "cftc_contract_market_code": COPPER_CONTRACT,
+        "$where": f"report_date_as_yyyy_mm_dd between '{start}' and '{end}'",
+        "$order": "report_date_as_yyyy_mm_dd",
+        "$limit": 50000,
+    }
+    try:
+        resp = requests.get(COT_URL, params=query, timeout=30)
+        resp.raise_for_status()
+        rows = resp.json()
+        df = parse_cot_rows(rows)
+    except Exception as exc:
+        logger.warning("COT: CFTC fetch failed, leaving positioning out — %s", exc)
+        return pd.DataFrame()
+    logger.info("COT: fetched %d weekly reports for contract %s", len(df), COPPER_CONTRACT)
     return df
 
 
-def _parse_cot_raw(raw: pd.DataFrame) -> pd.DataFrame:
-    """Extract key positioning columns from the raw Nasdaq Data Link response.
-
-    Column names vary across datasets; this handles the most common layout
-    for the futures-only disaggregated report.
-    """
-    out: dict[str, pd.Series] = {}
-
-    # Try common column names (exact names depend on dataset variant)
-    long_cols = [c for c in raw.columns if "Long" in c and "Noncommercial" in c]
-    short_cols = [c for c in raw.columns if "Short" in c and "Noncommercial" in c]
-    comm_long = [c for c in raw.columns if "Long" in c and "Commercial" in c]
-    comm_short = [c for c in raw.columns if "Short" in c and "Commercial" in c]
-    oi_cols = [c for c in raw.columns if "Open Interest" in c]
-
-    if long_cols and short_cols:
-        out["noncommercial_net"] = raw[long_cols[0]] - raw[short_cols[0]]
-    if comm_long and comm_short:
-        out["commercial_net"] = raw[comm_long[0]] - raw[comm_short[0]]
-    if oi_cols:
-        out["open_interest"] = raw[oi_cols[0]]
-
-    if not out:
-        # Fallback: use first few numeric columns as proxies
-        num_cols = raw.select_dtypes(include="number").columns[:4]
-        if len(num_cols) >= 2:
-            out["noncommercial_net"] = raw[num_cols[0]]
-            out["commercial_net"] = raw[num_cols[1]]
-        if len(num_cols) >= 3:
-            out["open_interest"] = raw[num_cols[2]]
-
-    df = pd.DataFrame(out, index=raw.index)
-    df.index = pd.DatetimeIndex(df.index).tz_localize(None)
-
-    if "open_interest" in df.columns and "noncommercial_net" in df.columns:
-        oi = df["open_interest"].replace(0, np.nan)
-        df["spec_ratio"] = df["noncommercial_net"] / oi
-
-    return df
+# The day the CFTC loaded its earlier reports into the API, all at once.
+_BULK_LOAD = pd.Timestamp("2022-09-13")
 
 
-def _synthetic_cot(start: str, end: str) -> pd.DataFrame:
-    """Generate synthetic weekly COT data for offline development."""
-    idx = pd.date_range(start, end, freq="W-FRI")
-    rng = np.random.default_rng(99)
-    n = len(idx)
-    return pd.DataFrame(
-        {
-            "commercial_net": rng.standard_normal(n).cumsum() * 1000 + 5000,
-            "noncommercial_net": rng.standard_normal(n).cumsum() * 800 + 3000,
-            "open_interest": np.abs(rng.standard_normal(n).cumsum() * 2000 + 150_000),
-            "spec_ratio": rng.standard_normal(n).cumsum() * 0.01 + 0.02,
-        },
-        index=idx,
+def parse_cot_rows(rows: list[dict]) -> pd.DataFrame:
+    """Turn the API's report rows into net positions."""
+    if not rows:
+        return pd.DataFrame()
+    index = pd.DatetimeIndex([row["report_date_as_yyyy_mm_dd"][:10] for row in rows])
+    published = pd.to_datetime([row.get(":created_at") for row in rows], utc=True)
+    raw = pd.DataFrame(
+        {name: [float(row[field]) for row in rows] for name, field in _FIELDS.items()},
+        index=index,
     )
+    out = pd.DataFrame({
+        "commercial_net": raw["comm_long"] - raw["comm_short"],
+        "noncommercial_net": raw["noncomm_long"] - raw["noncomm_short"],
+        "open_interest": raw["open_interest"],
+    })
+    out["spec_ratio"] = out["noncommercial_net"] / out["open_interest"]
+    out["published"] = published.tz_convert("America/New_York").tz_localize(None).normalize()
+    usable = ((raw["open_interest"] > 0)
+              & raw.abs().lt(float("inf")).all(axis=1))
+    if not usable.all():
+        logger.warning("COT: rejected %d reports with invalid figures", int((~usable).sum()))
+    usable &= out["published"].notna() & (out["published"] != _BULK_LOAD)
+    return out[usable].sort_index()
 
 
-def align_cot_to_daily(
-    cot_df: pd.DataFrame,
-    daily_index: pd.DatetimeIndex,
-) -> pd.DataFrame:
-    """Reindex weekly COT data to a daily business-day index via forward-fill.
+def align_cot_to_daily(cot_df: pd.DataFrame, daily_index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Place each weekly report on the rows where it was already public.
 
     Parameters
     ----------
     cot_df:
-        Weekly COT DataFrame (output of :func:`fetch_cot_data`).
+        Output of :func:`fetch_cot_data`, indexed by report date.
     daily_index:
-        The target daily date index (from yfinance data).
+        The target daily date index.
 
     Returns
     -------
     pd.DataFrame
-        COT columns aligned to ``daily_index``, forward-filled.
+        Positioning columns on ``daily_index``, carried forward from the business
+        day after each release.
     """
-    # Reindex to daily and forward-fill (COT is released weekly)
-    combined = cot_df.reindex(cot_df.index.union(daily_index)).sort_index()
-    combined = combined.ffill()
-    return combined.reindex(daily_index)
+    # Publication comes after copper's settlement, so the next business day.
+    usable = cot_df.sort_index()
+    usable.index = pd.DatetimeIndex(usable.pop("published")) + pd.offsets.BDay(1)
+    usable = usable.sort_index(kind="stable")
+    usable = usable[~usable.index.duplicated(keep="last")]
+    return usable.reindex(daily_index, method="ffill")

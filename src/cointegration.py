@@ -23,9 +23,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAIRS = [
     ("gold", "gold"),
     ("aluminium", "aluminium"),
-    ("oil", "oil"),
+    ("oil_wti", "oil"),
     ("dxy", "dxy"),
-    ("cny_usd", "cny"),
+    ("usd_cny", "cny"),
 ]
 
 
@@ -118,9 +118,13 @@ def add_cointegration_features(
     df: pd.DataFrame,
     pairs: Optional[list[tuple[str, str]]] = None,
     significance: float = 0.05,
-    window: int = 252,
+    window: Optional[int] = None,
+    diagnose: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, dict]]:
-    """Test copper against multiple assets and add ECT features for cointegrated pairs.
+    """Add an ECT feature against each asset present, and test each pair.
+
+    The Engle-Granger result reads the whole sample, so it is a diagnostic only:
+    it does not choose which columns exist.
 
     Parameters
     ----------
@@ -132,18 +136,22 @@ def add_cointegration_features(
     significance:
         p-value threshold for cointegration.
     window:
-        Minimum window for rolling ECT computation.
+        Minimum window for the ECT.  Default: 36 on monthly rows, 252 on daily.
+    diagnose:
+        Run the Engle-Granger test on each pair.  Without it ``results`` is empty.
 
     Returns
     -------
     df_aug : pd.DataFrame
-        Original DataFrame augmented with ``ect_{label}`` columns for
-        cointegrated pairs.
+        Original DataFrame augmented with ``ect_{label}`` columns.
     results : dict
         Cointegration test results for each pair.
     """
     if pairs is None:
         pairs = DEFAULT_PAIRS
+    if window is None:
+        spacing = df.index.to_series().diff().iloc[1:30].median()
+        window = 36 if pd.notna(spacing) and spacing.days > 20 else 252
 
     results: dict[str, dict] = {}
     ect_cols: dict[str, pd.Series] = {}
@@ -153,20 +161,19 @@ def add_cointegration_features(
             logger.info("Cointegration: column '%s' not in DataFrame, skipping", col)
             continue
 
-        is_coint, p_val, beta = test_cointegration(
-            df["copper_price"], df[col], significance=significance,
-        )
-        results[label] = {
-            "column": col,
-            "is_cointegrated": is_coint,
-            "p_value": p_val,
-            "beta": beta,
-        }
+        if diagnose:
+            is_coint, p_val, beta = test_cointegration(
+                df["copper_price"], df[col], significance=significance,
+            )
+            results[label] = {
+                "column": col,
+                "is_cointegrated": is_coint,
+                "p_value": p_val,
+                "beta": beta,
+            }
+            logger.info("Cointegration: ect_%s p=%.4f", label, p_val)
 
-        if is_coint:
-            ect = compute_ect(df["copper_price"], df[col], window=window)
-            ect_cols[f"ect_{label}"] = ect
-            logger.info("Cointegration: added ect_%s (p=%.4f)", label, p_val)
+        ect_cols[f"ect_{label}"] = compute_ect(df["copper_price"], df[col], window=window)
 
     if ect_cols:
         ect_df = pd.DataFrame(ect_cols, index=df.index)
